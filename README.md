@@ -3,7 +3,7 @@
 **简体中文** | [English](README_EN.md)
 
 想用 Debian？请从 [Debian 13 + Plasma Mobile 分支](https://github.com/NoobMaster233/meizu-m1892-mainline-linux/tree/codex/debian13-plasma-mobile)进入：
-[首次安装预览](https://github.com/NoobMaster233/meizu-m1892-mainline-linux/releases/tag/debian13-2026.10-preview.1) · [12 月维护更新](https://github.com/NoobMaster233/meizu-m1892-mainline-linux/releases/tag/debian13-2026.12-preview.2)。
+[首次安装预览](https://github.com/NoobMaster233/meizu-m1892-mainline-linux/releases/tag/debian13-2026.10-preview.1) · [12 月维护更新](https://github.com/NoobMaster233/meizu-m1892-mainline-linux/releases/tag/debian13-2026.12-preview.3)。
 下文是 postmarketOS 的使用说明；Debian 请使用相应分支的安装资产。
 
 这是面向魅族 16th Plus（`M1892`，骁龙 845）的实验性

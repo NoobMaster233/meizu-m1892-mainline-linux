@@ -3,7 +3,7 @@
 [简体中文](README.md) | **English**
 
 For Debian, use the [Debian 13 + Plasma Mobile branch](https://github.com/NoobMaster233/meizu-m1892-mainline-linux/tree/codex/debian13-plasma-mobile):
-[first-install preview](https://github.com/NoobMaster233/meizu-m1892-mainline-linux/releases/tag/debian13-2026.10-preview.1) · [December maintenance update](https://github.com/NoobMaster233/meizu-m1892-mainline-linux/releases/tag/debian13-2026.12-preview.2).
+[first-install preview](https://github.com/NoobMaster233/meizu-m1892-mainline-linux/releases/tag/debian13-2026.10-preview.1) · [December maintenance update](https://github.com/NoobMaster233/meizu-m1892-mainline-linux/releases/tag/debian13-2026.12-preview.3).
 This page describes the separate postmarketOS installation track.
 
 Experimental postmarketOS/Phosh and mainline-Linux port for the Meizu 16th
