@@ -1,0 +1,189 @@
+--- a/connection.go
++++ b/connection.go
+@@ -568,7 +568,8 @@
+ 	if active == nil {
+ 		return nil
+ 	}
+-	reg := c.state.imsSnapshot(active).reg
++	stack := c.state.imsSnapshot(active)
++	reg := stack.reg
+ 	err := deregisterRegistrar(reg)
+ 	budget := c.cfg.IMS.OwnContactDeregisterRetryBudget
+ 	rejected, statusOK := errors.AsType[*imssip.ResponseError](err)
+@@ -576,6 +577,20 @@
+ 		budget > defaultCloseTimeout && delay <= budget-defaultCloseTimeout {
+ 		// Maintenance has stopped, but the original SIP/secure access is
+ 		// still open. Do not re-REGISTER, rotate the Contact or retry early.
++		// TCP keepalive probes carry no SIP request and keep the protected
++		// stream usable when the server asks for an extended idle interval.
++		if stack.sip != nil {
++			if tcp, ok := stack.sip.PrimaryTransport().(interface {
++				SetKeepAliveConfig(net.KeepAliveConfig) error
++			}); ok {
++				conf := net.KeepAliveConfig{Enable: true, Idle: 10 * time.Second, Interval: 10 * time.Second, Count: 3}
++				if keepErr := tcp.SetKeepAliveConfig(conf); keepErr != nil {
++					c.logger.Warn("enabling cleanup TCP keepalive", "err", keepErr)
++				} else {
++					c.logger.Info("cleanup TCP keepalive enabled", "idle_seconds", 10)
++				}
++			}
++		}
+ 		c.logger.Info("waiting for IMS contact deregistration Retry-After", "seconds", int64(delay/time.Second))
+ 		timer := time.NewTimer(delay)
+ 		<-timer.C
+--- a/ipsec/transport/netstack_conn.go
++++ b/ipsec/transport/netstack_conn.go
+@@ -489,6 +489,23 @@
+ func (t *NetstackTCPConn) LocalAddr() net.Addr  { return cloneTCPAddr(t.local) }
+ func (t *NetstackTCPConn) RemoteAddr() net.Addr { return cloneTCPAddr(t.remote) }
+ 
++// SetKeepAliveConfig enables standard socket-level probes without sending SIP.
++func (t *NetstackTCPConn) SetKeepAliveConfig(cfg net.KeepAliveConfig) error {
++	t.mu.Lock()
++	conn, closed := t.conn, t.closed
++	t.mu.Unlock()
++	if closed || conn == nil {
++		return net.ErrClosed
++	}
++	tcp, ok := conn.(interface {
++		SetKeepAliveConfig(net.KeepAliveConfig) error
++	})
++	if !ok {
++		return errors.New("IMS netstack TCP connection has no keepalive configuration")
++	}
++	return tcp.SetKeepAliveConfig(cfg)
++}
++
+ // OutboundCapable reports whether this transport owns an initiated connection.
+ func (t *NetstackTCPConn) OutboundCapable() bool { return !t.passive }
+ 
+--- a/ipsec/transport/netstack/tcpip/gonet/gonet.go
++++ b/ipsec/transport/netstack/tcpip/gonet/gonet.go
+@@ -427,6 +427,31 @@
+ 	return nil
+ }
+ 
++// SetKeepAliveConfig configures ordinary TCP probes on this userspace socket.
++func (c *TCPConn) SetKeepAliveConfig(cfg net.KeepAliveConfig) error {
++	if cfg.Enable {
++		if cfg.Idle > 0 {
++			v := tcpip.KeepaliveIdleOption(cfg.Idle)
++			if err := c.ep.SetSockOpt(&v); err != nil {
++				return c.newOpError("set keepalive idle", errors.New(err.String()))
++			}
++		}
++		if cfg.Interval > 0 {
++			v := tcpip.KeepaliveIntervalOption(cfg.Interval)
++			if err := c.ep.SetSockOpt(&v); err != nil {
++				return c.newOpError("set keepalive interval", errors.New(err.String()))
++			}
++		}
++		if cfg.Count > 0 {
++			if err := c.ep.SetSockOptInt(tcpip.KeepaliveCountOption, cfg.Count); err != nil {
++				return c.newOpError("set keepalive count", errors.New(err.String()))
++			}
++		}
++	}
++	c.ep.SocketOptions().SetKeepAlive(cfg.Enable)
++	return nil
++}
++
+ // WaitClosed waits until the underlying TCP endpoint no longer needs to emit
+ // packets, including retransmissions during graceful close.
+ func (c *TCPConn) WaitClosed(ctx context.Context) error {
+--- a/ipsec/transport/netstack.go
++++ b/ipsec/transport/netstack.go
+@@ -607,8 +607,12 @@
+ 	if inner, recognized, valid := n.unprotect(pkt); recognized {
+ 		if valid {
+ 			proto, _, _, srcPort, dstPort := netstackPacketFlow(inner)
++			flags, tcpBytes := -1, 0
++			if inner.TCP != nil {
++				flags, tcpBytes = int(inner.TCP.Flags), len(inner.TCP.Payload)
++			}
+ 			n.session.Logger().Debug("IMS inner IPsec accepted transport packet",
+-				"protocol", proto, "src_port", srcPort, "dst_port", dstPort)
++				"protocol", proto, "src_port", srcPort, "dst_port", dstPort, "tcp_flags", flags, "tcp_payload_bytes", tcpBytes)
+ 			n.inject(inner)
+ 		} else {
+ 			n.session.Logger().Debug("IMS inner IPsec rejected packet", "outer_protocol", pkt.IP.Protocol)
+--- a/ipsec/transport/netstack_test.go
++++ b/ipsec/transport/netstack_test.go
+@@ -1032,6 +1032,77 @@
+ 	t.Fatal("Close() did not emit an ESP-protected TCP FIN")
+ }
+ 
++func TestNetstackSecureTCPKeepaliveUsesProtectedTransport(t *testing.T) {
++	clientLink, serverLink := newLoopbackPacketSessions()
++	client := newTestNetstack(t, clientLink)
++	server := newTestNetstack(t, serverLink)
++	clientCfg, serverCfg := testSecureTCPConfigs()
++	listener, err := server.ListenSecureTCP(t.Context(), serverCfg)
++	if err != nil {
++		t.Fatal(err)
++	}
++	closeAfterTest(t, listener)
++	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
++	defer cancel()
++	conn, err := client.DialSecureTCP(ctx, clientCfg)
++	if err != nil {
++		t.Fatal(err)
++	}
++	closeAfterTest(t, conn)
++	decoder := secureESPCodec(clientCfg.OutboundSPI, clientCfg.Encryption, clientCfg.EncryptionKey,
++		clientCfg.Integrity, clientCfg.IntegrityKey, clientCfg.OutboundSalt)
++	tcpSegments := func() []packet.TCPSegment {
++		var out []packet.TCPSegment
++		for _, p := range clientLink.snapshotWrites() {
++			if p.TCP != nil {
++				t.Fatal("IMS netstack emitted plaintext TCP")
++			}
++			if p.IP.Protocol != packet.ProtocolESP {
++				continue
++			}
++			decoded, err := decoder.Decode(p.IP.Payload)
++			if err != nil || decoded.NextHeader != packet.ProtocolTCP {
++				continue
++			}
++			inner, err := packet.DecodePayload(packet.ProtocolTCP, p.IP.SrcIP, p.IP.DstIP, decoded.Payload)
++			if err == nil && inner.TCP != nil {
++				out = append(out, *inner.TCP)
++			}
++		}
++		return out
++	}
++	var synSeq uint32
++	foundSYN := false
++	for _, s := range tcpSegments() {
++		if s.Flags&packet.TCPFlagSYN != 0 {
++			synSeq, foundSYN = s.Seq, true
++			break
++		}
++	}
++	if !foundSYN {
++		t.Fatal("missing protected TCP SYN")
++	}
++	if err := conn.SetKeepAliveConfig(net.KeepAliveConfig{Enable: true, Idle: 20 * time.Millisecond, Interval: 20 * time.Millisecond, Count: 3}); err != nil {
++		t.Fatal(err)
++	}
++	tick := time.NewTicker(10 * time.Millisecond)
++	defer tick.Stop()
++	for {
++		for _, s := range tcpSegments() {
++			// With no application data, SND.NXT is SYN+1. A TCP keepalive
++			// probes SND.NXT-1, unlike the ACK completing the handshake.
++			if s.Flags == packet.TCPFlagACK && s.Seq == synSeq && len(s.Payload) == 0 {
++				return
++			}
++		}
++		select {
++		case <-tick.C:
++		case <-ctx.Done():
++			t.Fatal("no protected TCP keepalive probe")
++		}
++	}
++}
++
+ func TestNetstackTCPReadReportsPacketSessionCause(t *testing.T) {
+ 	clientSession, serverSession := newLoopbackPacketSessions()
+ 	client := newTestNetstack(t, clientSession)

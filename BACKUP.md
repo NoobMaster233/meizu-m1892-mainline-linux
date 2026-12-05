@@ -22,11 +22,11 @@
 选择一个尚不存在的备份目录名，例如 `M1892-backup-before-linux`：
 
 ```powershell
-.\adb.exe shell "su -c 'test ! -e /sdcard/M1892-backup-before-linux && mkdir /sdcard/M1892-backup-before-linux'"
-.\adb.exe shell "su -c 'dd if=/dev/block/bootdevice/by-name/boot of=/sdcard/M1892-backup-before-linux/original-boot.img bs=4M'"
-.\adb.exe shell "su -c 'dd if=/dev/block/bootdevice/by-name/recovery of=/sdcard/M1892-backup-before-linux/original-recovery.img bs=4M'"
 if (Test-Path .\M1892-backup-before-linux) { throw '请选择全新的电脑备份目录' }
+.\adb.exe shell "su -c 'mkdir /sdcard/M1892-backup-before-linux && dd if=/dev/block/bootdevice/by-name/boot of=/sdcard/M1892-backup-before-linux/original-boot.img bs=4M && dd if=/dev/block/bootdevice/by-name/recovery of=/sdcard/M1892-backup-before-linux/original-recovery.img bs=4M'"
+if ($LASTEXITCODE -ne 0) { throw '备份未完成，请检查手机输出并使用新目录' }
 .\adb.exe pull /sdcard/M1892-backup-before-linux .\M1892-backup-before-linux
+if ($LASTEXITCODE -ne 0) { throw '备份传输未完成' }
 .\adb.exe shell "su -c 'sha256sum /sdcard/M1892-backup-before-linux/original-boot.img /sdcard/M1892-backup-before-linux/original-recovery.img'"
 Get-FileHash -Algorithm SHA256 .\M1892-backup-before-linux\*.img
 ```
@@ -40,11 +40,15 @@ SHA-256，并与手机输出逐一比较；若大小或校验不同请停止核�
 在手机自己的普通用户终端执行（`sudo` 使用自己设置的密码）：
 
 ```sh
-mkdir "$HOME/M1892-backup-before-linux"
-sudo dd if=/dev/disk/by-partlabel/boot of="$HOME/M1892-backup-before-linux/original-boot.img" bs=4M status=progress
-sudo dd if=/dev/disk/by-partlabel/recovery of="$HOME/M1892-backup-before-linux/original-recovery.img" bs=4M status=progress
-sudo chown -R "$(id -u):$(id -g)" "$HOME/M1892-backup-before-linux"
-sha256sum "$HOME/M1892-backup-before-linux/"*.img
+(
+  set -eu
+  backup="$HOME/M1892-backup-before-linux"
+  mkdir -m 0700 -- "$backup"
+  sudo dd if=/dev/disk/by-partlabel/boot of="$backup/original-boot.img" bs=4M status=progress
+  sudo dd if=/dev/disk/by-partlabel/recovery of="$backup/original-recovery.img" bs=4M status=progress
+  sudo chown "$(id -u):$(id -g)" "$backup/original-boot.img" "$backup/original-recovery.img"
+  sha256sum "$backup/original-boot.img" "$backup/original-recovery.img"
+)
 ```
 
 通过自己已经配置的 SSH/SFTP 或文件传输方式把整个目录复制到电脑；对电脑副本再次

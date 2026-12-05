@@ -1,0 +1,91 @@
+--- a/ipsec/transport/netstack_conn.go
++++ b/ipsec/transport/netstack_conn.go
+@@ -229,10 +229,14 @@
+ 			return
+ 		}
+ 
++		// RemoteAddr may acquire the TCP endpoint lock. The TCP receive path
++		// can write an ACK while holding that lock and re-enter the netstack.
++		// Read the address before acquiring the netstack mutex.
++		remote := conn.RemoteAddr()
+ 		l.netstack.mu.Lock()
+ 		var target *NetstackTCPConn
+ 		for transport := range l.transports {
+-			if sameTCPAddr(conn.RemoteAddr(), transport.remote) {
++			if sameTCPAddr(remote, transport.remote) {
+ 				target = transport
+ 				break
+ 			}
+--- /dev/null
++++ b/ipsec/transport/netstack_accept_lock_test.go
+@@ -0,0 +1,70 @@
++package transport
++
++import (
++	"net"
++	"testing"
++)
++
++// gVisor's RemoteAddr touches the TCP endpoint lock. Check that the caller
++// does not hold the netstack mutex when invoking this endpoint operation.
++type lockOrderPeer struct {
++	net.Conn
++	stack  *Netstack
++	addr   *net.TCPAddr
++	called bool
++	locked bool
++}
++
++func (p *lockOrderPeer) RemoteAddr() net.Addr {
++	p.called = true
++	if p.stack.mu.TryLock() {
++		p.stack.mu.Unlock()
++	} else {
++		p.locked = true
++	}
++	return p.addr
++}
++
++type oneTCPAcceptListener struct {
++	net.Listener
++	peer net.Conn
++}
++
++func (l *oneTCPAcceptListener) Accept() (net.Conn, error) {
++	if l.peer == nil {
++		return nil, net.ErrClosed
++	}
++	peer := l.peer
++	l.peer = nil
++	return peer, nil
++}
++
++func TestNetstackTCPAcceptReadsAddressOutsideMutex(t *testing.T) {
++	stack := new(Netstack)
++	remote := &net.TCPAddr{IP: net.ParseIP("192.0.2.19"), Port: 6057}
++	peer := &lockOrderPeer{stack: stack, addr: remote}
++	transport := &NetstackTCPConn{
++		remote: remote,
++		accept: make(chan net.Conn, 1),
++		done:   make(chan struct{}),
++	}
++	listener := &netstackTCPListener{
++		netstack:   stack,
++		listener:   &oneTCPAcceptListener{peer: peer},
++		transports: map[*NetstackTCPConn]struct{}{transport: {}},
++		done:       make(chan struct{}),
++		exited:     make(chan struct{}),
++	}
++	listener.acceptLoop()
++	if !peer.called || peer.locked {
++		t.Fatal("TCP accept queried the endpoint address under the netstack mutex")
++	}
++	select {
++	case got := <-transport.accept:
++		if got != peer {
++			t.Fatal("listener did not deliver the accepted peer to the matching transport")
++		}
++	default:
++		t.Fatal("listener did not deliver a matching connection")
++	}
++}

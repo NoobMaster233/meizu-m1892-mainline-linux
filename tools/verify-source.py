@@ -61,6 +61,8 @@ for path in root.rglob("*"):
         if ip.is_private and not (ip.is_loopback or ip.is_unspecified or ip.is_link_local or ip.is_reserved) and not (
             ip in ipaddress.ip_network("192.168.77.0/24") or
             ip in ipaddress.ip_network("192.0.2.0/24") or
+            # Reserved benchmark range used by the resolver's Fake-IP tests.
+            ip in ipaddress.ip_network("198.18.0.0/15") or
             ip in ipaddress.ip_network("198.51.100.0/24") or
             ip in ipaddress.ip_network("203.0.113.0/24")):
             errors.append((name, "owner-network-address"))

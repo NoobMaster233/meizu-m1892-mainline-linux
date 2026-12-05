@@ -2,9 +2,13 @@
 
 [简体中文](PACKAGE_INSTALL.md) | English
 
-Use this guide with the matching complete installation bundle attached to a
-Release. GitHub's automatically generated “Source code” archive is not a flash
-package. Do not use an unpublished, unvalidated candidate on a daily-use device.
+Use this guide with the [full installation preview](https://github.com/NoobMaster233/meizu-m1892-mainline-linux/releases/tag/debian13-2026.10-preview.1).
+Download `m1892-debian13-plasma-mobile-install.zip` and its checksum from that
+release. If Debian is already installed, use the [maintenance update](MAINTENANCE_EN.md).
+
+The complete ZIP has passed offline checks and is a preview for users with
+backups and a recovery path. Download the named file under Assets and use the
+matching Debian files from that bundle.
 
 ## Requirements
 
@@ -33,6 +37,7 @@ Get-FileHash -Algorithm SHA256 .\m1892-debian13-plasma-mobile-install.zip
 ```
 
 Compare with the sidecar, then extract the entire ZIP, for example to `C:\M1892`.
+Enter the extracted `m1892-install` subdirectory before running the installer.
 Do not run inside the ZIP viewer or combine files from different releases.
 The directory contains `Install.ps1`, `Transport.psm1`, `install.cmd`,
 `manifest.json`, the RAM environment, system image, Boot and Recovery template.
@@ -80,8 +85,8 @@ provided by default; English is selectable. There is no shared default password.
 Check touch, rotation, sound and your required network functions.
 
 Normal mode uses USB Host, so installation debug ports disappear. Expansion uses
-actual userdata capacity; 128 GB has hardware evidence, other-capacity limitations
-are stated in the Release. Restore your own apps, accounts, games and ROMs.
+actual userdata capacity; earlier images have 128 GB hardware test records.
+Restore your own apps, accounts, games and ROMs.
 
 ## Errors and recovery
 
@@ -97,13 +102,26 @@ are stated in the Release. Restore your own apps, accounts, games and ROMs.
 - Restore an old system using its matching boot/recovery and system backup or the
   model's official recovery procedure. Restoring Boot cannot recover erased userdata.
 
-Example for restoring your own matching Boot backup:
+To restore Boot, connect one Fastboot device and compare its serial number to
+your backup record. This first block only reads device and file information:
 
 ```powershell
-.\platform-tools\fastboot.exe getvar product
-.\platform-tools\fastboot.exe getvar unlocked
-.\platform-tools\fastboot.exe flash boot .\original-boot.img
-.\platform-tools\fastboot.exe reboot
+$fastboot = '.\platform-tools\fastboot.exe'
+& $fastboot devices
+$serial = Read-Host 'Enter the verified Fastboot serial'
+& $fastboot -s $serial getvar product
+& $fastboot -s $serial getvar unlocked
+(Get-Item -LiteralPath .\original-boot.img).Length
+Get-FileHash -Algorithm SHA256 -LiteralPath .\original-boot.img
+```
+
+Proceed once the device reports `M1892` and unlocked, and your own Boot backup
+is exactly 67,108,864 bytes with the SHA-256 recorded for that device. Reboot
+after the flash succeeds:
+
+```powershell
+& $fastboot -s $serial flash boot .\original-boot.img
+if ($LASTEXITCODE -eq 0) { & $fastboot -s $serial reboot }
 ```
 
 Never directly flash `m1892-recovery-template.bin`: the installer combines it with

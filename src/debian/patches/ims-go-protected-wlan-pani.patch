@@ -1,0 +1,69 @@
+diff --git a/ims.go b/ims.go
+index 7262a7c..0be0e2c 100644
+--- a/ims.go
++++ b/ims.go
+@@ -44,6 +44,10 @@ func (c *Client) openIMS(ctx context.Context, setup *connectSetup) error {
+ 	setup.ims.sip = imsSession
+ 
+ 	regConfig := c.buildRegistrationConfig(setup.imsCfg, accessIMS.Security)
++	// openVoWiFiAccess returns only after verified SWu authentication and SA
++	// establishment. TS 24.229 5.1.1.2.1(h) and IR.51 2.2.1 allow the access
++	// information on this protected bootstrap; SIP AKA still follows normally.
++	_, regConfig.AccessSecurityEstablished = setup.access.(*voWiFiAccess)
+ 	regConfig.OnRegistrationChange = c.notifyRegistrationChange
+ 	reg, err := registration.New(regConfig, imsSession, c.card)
+ 	if err != nil {
+diff --git a/ims/registration/registrar.go b/ims/registration/registrar.go
+index bfe980a..471fb62 100644
+--- a/ims/registration/registrar.go
++++ b/ims/registration/registrar.go
+@@ -34,11 +34,15 @@ const (
+ 
+ // Config specifies registration identity, transport security, and notifications.
+ type Config struct {
+-	PrivateIdentity           string
+-	PublicIdentity            string
+-	HomeDomain                string
+-	UserAgent                 string
+-	AccessNetworkInfo         string
++	PrivateIdentity   string
++	PublicIdentity    string
++	HomeDomain        string
++	UserAgent         string
++	AccessNetworkInfo string
++	// AccessSecurityEstablished records an already authenticated/integrity-
++	// protected access tunnel. It permits initial PANI; it never bypasses AKA
++	// or marks SIP authorization as successful.
++	AccessSecurityEstablished bool
+ 	WLANNodeID                string
+ 	RegisterExpires           time.Duration
+ 	IMEI                      string
+diff --git a/ims/registration/registrar_test.go b/ims/registration/registrar_test.go
+index 5894c1f..84efc4c 100644
+--- a/ims/registration/registrar_test.go
++++ b/ims/registration/registrar_test.go
+@@ -885,6 +885,11 @@ func TestBuildRegisterAccessNetworkInfoFollowsSecurityState(t *testing.T) {
+ 			name: "unprotected initial register omits access network info",
+ 			cfg:  Config{WLANNodeID: "AA:BB:CC"},
+ 		},
++		{
++			name: "verified access tunnel includes initial WLAN info",
++			cfg:  Config{WLANNodeID: "AA:BB:CC", AccessSecurityEstablished: true},
++			want: "IEEE-802.11;i-wlan-node-id=aabbcc",
++		},
+ 		{
+ 			name: "LTE bootstrap includes access network info",
+ 			cfg: Config{
+diff --git a/ims/registration/request.go b/ims/registration/request.go
+index b882ea5..34d4610 100644
+--- a/ims/registration/request.go
++++ b/ims/registration/request.go
+@@ -154,7 +154,7 @@ func (s *Registrar) buildRegisterRequestForFlow(auth *security.Authorization, le
+ 		Keep: true,
+ 	}))
+ 	accessNetworkInfo := ""
+-	if registerCanCarryAccessNetworkInfo(state.AccessNetworkInfo, auth, verify, flow) {
++	if s.cfg.AccessSecurityEstablished || registerCanCarryAccessNetworkInfo(state.AccessNetworkInfo, auth, verify, flow) {
+ 		accessNetworkInfo = state.AccessNetworkInfo
+ 	}
+ 	sip.ClientRequestPolicy{

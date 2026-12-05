@@ -1,0 +1,225 @@
+--- a/config.go
++++ b/config.go
+@@ -76,6 +76,10 @@
+ 	// DeregisterOwnContactOnClose gives a bounded standalone session explicit
+ 	// cleanup without removing any other contact for this identity.
+ 	DeregisterOwnContactOnClose bool
++	// OwnContactDeregisterRetryBudget allows one retry on a 503 with
++	// Retry-After, retaining the original authenticated access until then.
++	// Zero leaves normal shutdown unchanged.
++	OwnContactDeregisterRetryBudget time.Duration
+ 	// RegistrationGroup enables RFC 5626 multiple registration. Share the
+ 	// same group between Clients that use the same USIM and IMS identity.
+ 	RegistrationGroup *registration.Group
+@@ -363,6 +367,10 @@
+ 	if c.MaxRegisterExpires < 0 || (c.MaxRegisterExpires > 0 && c.RegisterExpires > c.MaxRegisterExpires) {
+ 		return ServiceConfig{}, errors.New("normalizing ims config: configured registration exceeds lease cap")
+ 	}
++	if c.OwnContactDeregisterRetryBudget < 0 || c.OwnContactDeregisterRetryBudget > 10*time.Minute ||
++		(c.OwnContactDeregisterRetryBudget > 0 && !c.DeregisterOwnContactOnClose) {
++		return ServiceConfig{}, errors.New("normalizing ims config: bounded deregistration retry requires own-contact shutdown")
++	}
+ 	if c.USSDDomain == "" {
+ 		c.USSDDomain = string(imsussd.DomainIMS)
+ 	}
+--- a/connection.go
++++ b/connection.go
+@@ -568,7 +568,20 @@
+ 	if active == nil {
+ 		return nil
+ 	}
+-	err := deregisterRegistrar(c.state.imsSnapshot(active).reg)
++	reg := c.state.imsSnapshot(active).reg
++	err := deregisterRegistrar(reg)
++	budget := c.cfg.IMS.OwnContactDeregisterRetryBudget
++	rejected, statusOK := errors.AsType[*imssip.ResponseError](err)
++	if delay, ok := registration.RetryAfterDelay(err); ok && statusOK && rejected.StatusCode == 503 &&
++		budget > defaultCloseTimeout && delay <= budget-defaultCloseTimeout {
++		// Maintenance has stopped, but the original SIP/secure access is
++		// still open. Do not re-REGISTER, rotate the Contact or retry early.
++		c.logger.Info("waiting for IMS contact deregistration Retry-After", "seconds", int64(delay/time.Second))
++		timer := time.NewTimer(delay)
++		<-timer.C
++		c.logger.Info("retrying same IMS contact deregistration")
++		err = deregisterRegistrar(reg)
++	}
+ 	if _, rejected := errors.AsType[*imssip.ResponseError](err); rejected {
+ 		// A remote rejection cannot prevent local shutdown. Other failures may
+ 		// originate in local registration cleanup and must remain observable.
+--- a/ims/registration/registrar.go
++++ b/ims/registration/registrar.go
+@@ -996,6 +996,15 @@
+ 	return s.buildDeregister(auth, verify), nil
+ }
+ 
++type deregistrationUnavailable struct {
++	cause error
++	delay time.Duration
++}
++
++func (e *deregistrationUnavailable) Error() string                  { return e.cause.Error() }
++func (e *deregistrationUnavailable) Unwrap() error                  { return e.cause }
++func (e *deregistrationUnavailable) retryAfterDelay() time.Duration { return e.delay }
++
+ func (s *Registrar) handleDeregisterResponse(resp sip.Message, challenged *bool, challenge *security.Challenge) (bool, error) {
+ 	switch resp.StatusCode() {
+ 	case sipStatusOK:
+@@ -1013,6 +1022,12 @@
+ 		*challenged = true
+ 		return false, nil
+ 	default:
+-		return false, fmt.Errorf("unexpected response: %w", sip.NewResponseError(resp))
++		err := fmt.Errorf("unexpected response: %w", sip.NewResponseError(resp))
++		if resp.StatusCode() == sipStatusServiceUnavailable {
++			if delay, ok := retryAfterDelay(resp); ok {
++				return false, &deregistrationUnavailable{cause: err, delay: delay}
++			}
++		}
++		return false, err
+ 	}
+ }
+--- a/examples/main.go
++++ b/examples/main.go
+@@ -58,6 +58,7 @@
+ 	receiveOnly       bool
+ 	ipv4PDN           bool
+ 	receiveWindow     time.Duration
++	deregisterBudget  time.Duration
+ 	inspectDeviceIDs  string
+ 	imei              string
+ 	epdgAddr          string
+@@ -122,6 +123,7 @@
+ 	flag.BoolVar(&opt.receiveOnly, "receive-only", false, "forbid outgoing SMS, USSD and SIM bridge operations before opening a device")
+ 	flag.BoolVar(&opt.ipv4PDN, "iwlan-ipv4-only", false, "require IPv4 IMS over SWu; only for a receive-only, active-slot experiment")
+ 	flag.DurationVar(&opt.receiveWindow, "receive-window", 0, "bounded receive observation after registration, with local-contact deregistration on exit")
++	flag.DurationVar(&opt.deregisterBudget, "own-contact-deregister-retry-budget", 0, "allow one current-contact cleanup retry after a network 503 Retry-After (bounded; receive window only)")
+ 	flag.StringVar(&opt.inspectDeviceIDs, "inspect-device-identities", "", "query primary/secondary DMS identities and save only secondary IMEI to a new private file; no network registration")
+ 	flag.StringVar(&opt.imei, "imei", "", "UE IMEI used for SWu authentication")
+ 	flag.StringVar(&opt.epdgAddr, "epdg", "", "optional ePDG host:port or host; default uses MCC/MNC from the card")
+@@ -191,6 +193,9 @@
+ }
+ 
+ func run(opt options) (resultErr error) {
++	if opt.deregisterBudget < 0 || opt.deregisterBudget > 10*time.Minute || (opt.deregisterBudget > 0 && opt.receiveWindow <= 0) {
++		return errors.New("own-contact deregistration retry requires a bounded receive observation window")
++	}
+ 	if opt.receiveWindow < 0 || opt.receiveWindow > 15*time.Minute {
+ 		return errors.New("receive observation window must not exceed 15 minutes")
+ 	}
+@@ -296,19 +301,20 @@
+ 			},
+ 		}),
+ 		IMS: ims.ServiceConfig{
+-			Transport:                   opt.transport,
+-			PrivateIdentity:             opt.privateID,
+-			PublicIdentity:              opt.publicID,
+-			HomeDomain:                  opt.homeDomain,
+-			PhoneContextDomain:          opt.phoneContext,
+-			UserAgent:                   opt.userAgent,
+-			AccessNetworkInfo:           opt.pani,
+-			WLANNodeID:                  opt.wlanNodeID,
+-			RegisterExpires:             opt.expires,
+-			MaxRegisterExpires:          maxLease,
+-			DeregisterOwnContactOnClose: opt.receiveWindow > 0,
+-			SIPServerPort:               opt.sipPort,
+-			SIPTimers:                   sipTimersFromOptions(opt),
++			Transport:                       opt.transport,
++			PrivateIdentity:                 opt.privateID,
++			PublicIdentity:                  opt.publicID,
++			HomeDomain:                      opt.homeDomain,
++			PhoneContextDomain:              opt.phoneContext,
++			UserAgent:                       opt.userAgent,
++			AccessNetworkInfo:               opt.pani,
++			WLANNodeID:                      opt.wlanNodeID,
++			RegisterExpires:                 opt.expires,
++			MaxRegisterExpires:              maxLease,
++			DeregisterOwnContactOnClose:     opt.receiveWindow > 0,
++			OwnContactDeregisterRetryBudget: opt.deregisterBudget,
++			SIPServerPort:                   opt.sipPort,
++			SIPTimers:                       sipTimersFromOptions(opt),
+ 		},
+ 	}
+ 
+@@ -377,7 +383,6 @@
+ 	} else {
+ 		<-ctx.Done()
+ 	}
+-	stop()
+ 	return nil
+ }
+ 
+--- a/client_test.go
++++ b/client_test.go
+@@ -1978,11 +1978,16 @@
+ 		setupRollback     bool
+ 		wantWrites        int
+ 		deregisterStatus  int
++		deregisterBudget  time.Duration
++		retryAfter        string
+ 		cleanupErr        error
+ 		wantProtocolError bool
+ 	}{
+ 		{name: "single registration keeps existing close behavior", wantWrites: 2},
+ 		{name: "explicit standalone cleanup removes its contact", ownContact: true, wantWrites: 3},
++		{name: "standalone cleanup retries only the same contact after 503", ownContact: true, wantWrites: 4, deregisterStatus: 503, deregisterBudget: 7 * time.Second, retryAfter: "1"},
++		{name: "standalone cleanup does not retry outside its budget", ownContact: true, wantWrites: 3, deregisterStatus: 503, deregisterBudget: 6 * time.Second, retryAfter: "2"},
++		{name: "standalone cleanup does not retry a 503 without delay", ownContact: true, wantWrites: 3, deregisterStatus: 503, deregisterBudget: 7 * time.Second},
+ 		{name: "failed setup removes only the explicit standalone contact", ownContact: true, setupRollback: true, wantWrites: 3},
+ 		{name: "malformed authentication challenge remains an error", multiple: true, wantWrites: 3, deregisterStatus: 401, wantProtocolError: true},
+ 		{name: "remote 503 does not fail local close", multiple: true, wantWrites: 3, deregisterStatus: 503},
+@@ -1999,6 +2004,7 @@
+ 			transport.closeErr = tt.cleanupErr
+ 			nonce := testNonce()
+ 			var registeredContact string
++			var retryNotBefore time.Time
+ 			var group *registration.Group
+ 			if tt.multiple {
+ 				group = NewRegistrationGroup()
+@@ -2022,7 +2028,7 @@
+ 						resp.Headers.Add("Contact", req.Header("Contact")+";expires=60")
+ 					}
+ 					transport.queueRead(resp)
+-				case 3:
++				case 3, 4:
+ 					if !tt.multiple && !tt.ownContact {
+ 						t.Fatalf("unexpected deregistration for a single registration")
+ 					}
+@@ -2047,7 +2053,18 @@
+ 					if status == 0 {
+ 						status = 200
+ 					}
+-					transport.queueRead(newIMSResponse(req, status, "test response"))
++					if transport.writeCount() == 4 {
++						if time.Now().Before(retryNotBefore) {
++							t.Error("deregistration retried before Retry-After elapsed")
++						}
++						status = 200
++					}
++					resp := newIMSResponse(req, status, "test response")
++					if status == 503 && tt.retryAfter != "" {
++						resp.Headers.Add("Retry-After", tt.retryAfter)
++						retryNotBefore = time.Now().Add(time.Second)
++					}
++					transport.queueRead(resp)
+ 				default:
+ 					t.Fatalf("unexpected write count %d", transport.writeCount())
+ 				}
+@@ -2085,7 +2102,7 @@
+ 				client := newReadyClient(t, Config{
+ 					Terminal: TerminalInfo{ID: testIMEI},
+ 					Access:   VoWiFi(VoWiFiConfig{}),
+-					IMS:      ServiceConfig{RegistrationGroup: group, DeregisterOwnContactOnClose: tt.ownContact},
++					IMS:      ServiceConfig{RegistrationGroup: group, DeregisterOwnContactOnClose: tt.ownContact, OwnContactDeregisterRetryBudget: tt.deregisterBudget},
+ 				})
+ 				setClientActive(t, client, &activeConn{
+ 					scope: newConnectionScope(),
+--- a/examples/receive_window_test.go
++++ b/examples/receive_window_test.go
+@@ -13,6 +13,7 @@
+ 		options options
+ 		want    string
+ 	}{
++		{options{deregisterBudget: time.Second}, "requires a bounded receive observation"},
+ 		{options{receiveWindow: -time.Second}, "must not exceed"},
+ 		{options{receiveWindow: 16 * time.Minute}, "must not exceed"},
+ 		{options{receiveWindow: time.Second, slot: 2, driverKind: "qrtr"}, "requires IPv4-only"},

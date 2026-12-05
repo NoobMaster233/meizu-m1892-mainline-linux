@@ -1,0 +1,4 @@
+#!/bin/sh
+set -e
+if [ -d /run/systemd/system ]; then systemctl daemon-reload; fi
+# Intentionally no enable/start: receive-only slot policy is an owner choice.

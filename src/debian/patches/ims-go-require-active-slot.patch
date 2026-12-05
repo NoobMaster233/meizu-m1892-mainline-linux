@@ -1,0 +1,299 @@
+diff --git a/examples/main.go b/examples/main.go
+index e827acb..0d354a6 100644
+--- a/examples/main.go
++++ b/examples/main.go
+@@ -44,44 +44,48 @@ const (
+ )
+ 
+ type options struct {
+-	carrierConfigDir string
+-	debug            bool
+-	driverKind       string
+-	listReaders      bool
+-	readerName       string
+-	device           string
+-	ccidTCPListen    string
+-	apduTimeout      time.Duration
+-	slot             int
+-	imei             string
+-	epdgAddr         string
+-	transport        string
+-	expires          time.Duration
+-	privateID        string
+-	publicID         string
+-	homeDomain       string
+-	phoneContext     string
+-	userAgent        string
+-	pani             string
+-	wlanNodeID       string
+-	terminalVendor   string
+-	terminalModel    string
+-	terminalSW       string
+-	terminalBuild    string
+-	sipPort          int
+-	sipT1            time.Duration
+-	sipT2            time.Duration
+-	sipT4            time.Duration
+-	sipTimerB        time.Duration
+-	sipTimerD        time.Duration
+-	sipTimerF        time.Duration
+-	sipTimerH        time.Duration
+-	sipTimerJ        time.Duration
+-	nattKeepalive    time.Duration
+-	ikeRetransmit    string
+-	sendTo           string
+-	sendText         string
+-	ussdCode         string
++	carrierConfigDir  string
++	debug             bool
++	driverKind        string
++	listReaders       bool
++	readerName        string
++	device            string
++	ccidTCPListen     string
++	apduTimeout       time.Duration
++	slot              int
++	requireActiveSlot bool
++	inspectSIM        bool
++	receiveOnly       bool
++	inspectDeviceIDs  string
++	imei              string
++	epdgAddr          string
++	transport         string
++	expires           time.Duration
++	privateID         string
++	publicID          string
++	homeDomain        string
++	phoneContext      string
++	userAgent         string
++	pani              string
++	wlanNodeID        string
++	terminalVendor    string
++	terminalModel     string
++	terminalSW        string
++	terminalBuild     string
++	sipPort           int
++	sipT1             time.Duration
++	sipT2             time.Duration
++	sipT4             time.Duration
++	sipTimerB         time.Duration
++	sipTimerD         time.Duration
++	sipTimerF         time.Duration
++	sipTimerH         time.Duration
++	sipTimerJ         time.Duration
++	nattKeepalive     time.Duration
++	ikeRetransmit     string
++	sendTo            string
++	sendText          string
++	ussdCode          string
+ }
+ 
+ func main() {
+@@ -111,6 +115,10 @@ func parseFlags() options {
+ 	flag.StringVar(&opt.ccidTCPListen, "ccid-tcp-listen", "", "listen address for temporary CCID TCP APDU server, for example :9999")
+ 	flag.DurationVar(&opt.apduTimeout, "apdu-timeout", defaultAPDUTimeout, "APDU TCP read/write timeout for -driver ccid-tcp")
+ 	flag.IntVar(&opt.slot, "slot", 1, "physical SIM slot for -driver qmi or -driver qrtr")
++	flag.BoolVar(&opt.requireActiveSlot, "require-active-slot", false, "refuse to switch or guess physical SIM slot mappings")
++	flag.BoolVar(&opt.inspectSIM, "inspect-sim", false, "read selected SIM metadata without network registration or authentication")
++	flag.BoolVar(&opt.receiveOnly, "receive-only", false, "forbid outgoing SMS, USSD and SIM bridge operations before opening a device")
++	flag.StringVar(&opt.inspectDeviceIDs, "inspect-device-identities", "", "query primary/secondary DMS identities and save only secondary IMEI to a new private file; no network registration")
+ 	flag.StringVar(&opt.imei, "imei", "", "UE IMEI used for SWu authentication")
+ 	flag.StringVar(&opt.epdgAddr, "epdg", "", "optional ePDG host:port or host; default uses MCC/MNC from the card")
+ 	flag.StringVar(&opt.transport, "transport", "", "IMS SIP transport override: tcp or udp")
+@@ -179,8 +187,14 @@ func parseDurationList(value string) ([]time.Duration, error) {
+ }
+ 
+ func run(opt options) error {
++	if opt.receiveOnly && (opt.sendTo != "" || opt.sendText != "" || opt.ussdCode != "" || opt.ccidTCPListen != "") {
++		return errors.New("receive-only mode forbids outgoing SMS, USSD and SIM bridge operations")
++	}
+ 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+ 	defer stop()
++	if opt.inspectDeviceIDs != "" {
++		return inspectDeviceIdentities(ctx, opt)
++	}
+ 
+ 	if opt.listReaders {
+ 		if !strings.EqualFold(strings.TrimSpace(opt.driverKind), "pcsc") {
+@@ -192,6 +206,12 @@ func run(opt options) error {
+ 	if opt.ccidTCPListen != "" {
+ 		return serveTCPAPDUServer(ctx, opt)
+ 	}
++	if opt.inspectSIM {
++		if opt.sendTo != "" || opt.sendText != "" || opt.ussdCode != "" {
++			return errors.New("SIM inspection forbids transmission options")
++		}
++		return inspectSelectedSIM(ctx, opt)
++	}
+ 
+ 	if opt.imei == "" {
+ 		return errors.New("running example: -imei is required")
+@@ -316,6 +336,75 @@ func run(opt options) error {
+ 	return nil
+ }
+ 
++func inspectSelectedSIM(ctx context.Context, opt options) (resultErr error) {
++	reader, err := openDriver(ctx, opt)
++	if err != nil {
++		return err
++	}
++	defer func() { resultErr = errors.Join(resultErr, reader.Close()) }()
++	card, err := usim.New(ctx, reader, nil)
++	if err != nil {
++		return err
++	}
++	return json.NewEncoder(os.Stdout).Encode(map[string]any{
++		"mcc": card.MCC(), "mnc": card.MNC(), "home_domain": card.HomeDomain(),
++		"private_identity_present":   card.PrivateIdentity() != "",
++		"public_identity_present":    card.PublicIdentity() != "",
++		"private_identity_uses_imsi": strings.HasPrefix(card.PrivateIdentity(), card.IMSI()+"@"),
++		"identifiers_omitted":        true, "network_registration": false,
++	})
++}
++
++func inspectDeviceIdentities(ctx context.Context, opt options) (resultErr error) {
++	if opt.driverKind != "qrtr" {
++		return errors.New("device identity inspection requires QRTR")
++	}
++	parent, err := os.Stat(filepath.Dir(opt.inspectDeviceIDs))
++	if err != nil || !parent.IsDir() || parent.Mode().Perm()&0077 != 0 {
++		return errors.New("identity output requires a private directory")
++	}
++	transport, err := wwanqrtr.Open(ctx)
++	if err != nil {
++		return err
++	}
++	client, err := qcom.NewClient(transport)
++	if err != nil {
++		return errors.Join(err, transport.Close())
++	}
++	defer func() { resultErr = errors.Join(resultErr, client.Close()) }()
++	var identities [2]string
++	for i, sub := range []qcom.DMSSubscription{qcom.DMSSubscriptionPrimary, qcom.DMSSubscriptionSecondary} {
++		if err = client.DMSBindSubscription(ctx, sub); err != nil {
++			return err
++		}
++		binding, err := client.DMSBoundSubscription(ctx)
++		if err != nil {
++			return err
++		}
++		if !binding.SubscriptionKnown || binding.Subscription != sub {
++			return errors.New("DMS subscription readback mismatch")
++		}
++		ids, err := client.SerialNumbers(ctx)
++		if err != nil {
++			return err
++		}
++		if !ids.IMEIKnown || len(ids.IMEI) != 15 || strings.Trim(ids.IMEI, "0123456789") != "" {
++			return errors.New("DMS did not return a valid IMEI")
++		}
++		identities[i] = ids.IMEI
++	}
++	f, err := os.OpenFile(opt.inspectDeviceIDs, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0600)
++	if err != nil {
++		return err
++	}
++	_, writeErr := fmt.Fprintln(f, identities[1])
++	if err = errors.Join(writeErr, f.Sync(), f.Close()); err != nil {
++		return err
++	}
++	fmt.Printf("DMS_IDENTITIES_CHECK primary_valid=true secondary_valid=true equal=%t values_omitted=true network_registration=false\n", identities[0] == identities[1])
++	return nil
++}
++
+ func connectWithWFCUserActionPolling(ctx context.Context, connect func(context.Context) error, interval time.Duration) error {
+ 	return connectWithWFCServiceFlow(ctx, connect, interval, consoleWFCServiceFlow)
+ }
+@@ -646,13 +735,13 @@ func openDriver(ctx context.Context, opt options) (usimcard.Reader, error) {
+ 		if opt.device == "" {
+ 			return nil, errors.New("opening QMI driver: -device is required")
+ 		}
+-		drv, err := openQCOMQMIReader(ctx, opt.device, opt.slot)
++		drv, err := openQCOMQMIReader(ctx, opt.device, opt.slot, opt.requireActiveSlot)
+ 		if err != nil {
+ 			return nil, fmt.Errorf("opening QMI driver: %w", err)
+ 		}
+ 		return drv, nil
+ 	case "qrtr":
+-		drv, err := openQCOMQRTRReader(ctx, opt.slot)
++		drv, err := openQCOMQRTRReader(ctx, opt.slot, opt.requireActiveSlot)
+ 		if err != nil {
+ 			return nil, fmt.Errorf("opening QRTR driver: %w", err)
+ 		}
+@@ -670,7 +759,7 @@ func openAPDUReader(tx usimcard.Transmitter) (usimcard.Reader, error) {
+ 	return reader, nil
+ }
+ 
+-func openQCOMQMIReader(ctx context.Context, device string, slot int) (usimcard.Reader, error) {
++func openQCOMQMIReader(ctx context.Context, device string, slot int, requireActive bool) (usimcard.Reader, error) {
+ 	qmiSlot, err := qcomSlot(slot)
+ 	if err != nil {
+ 		return nil, err
+@@ -679,7 +768,11 @@ func openQCOMQMIReader(ctx context.Context, device string, slot int) (usimcard.R
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	reader, err := qcom.NewClient(transport, qcom.WithSlot(qmiSlot))
++	opts := []qcom.Option{qcom.WithSlot(qmiSlot)}
++	if requireActive {
++		opts = append(opts, qcom.WithRequireActiveSlot())
++	}
++	reader, err := qcom.NewClient(transport, opts...)
+ 	if err != nil {
+ 		return nil, errors.Join(err, transport.Close())
+ 	}
+@@ -689,7 +782,7 @@ func openQCOMQMIReader(ctx context.Context, device string, slot int) (usimcard.R
+ 	return openQCOMAdapter(reader)
+ }
+ 
+-func openQCOMQRTRReader(ctx context.Context, slot int) (usimcard.Reader, error) {
++func openQCOMQRTRReader(ctx context.Context, slot int, requireActive bool) (usimcard.Reader, error) {
+ 	qmiSlot, err := qcomSlot(slot)
+ 	if err != nil {
+ 		return nil, err
+@@ -698,7 +791,11 @@ func openQCOMQRTRReader(ctx context.Context, slot int) (usimcard.Reader, error)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	reader, err := qcom.NewClient(transport, qcom.WithSlot(qmiSlot))
++	opts := []qcom.Option{qcom.WithSlot(qmiSlot)}
++	if requireActive {
++		opts = append(opts, qcom.WithRequireActiveSlot())
++	}
++	reader, err := qcom.NewClient(transport, opts...)
+ 	if err != nil {
+ 		return nil, errors.Join(err, transport.Close())
+ 	}
+diff --git a/examples/receive_only_test.go b/examples/receive_only_test.go
+new file mode 100644
+index 0000000..e3aeb07
+--- /dev/null
++++ b/examples/receive_only_test.go
+@@ -0,0 +1,27 @@
++//go:build linux
++
++package main
++
++import (
++	"strings"
++	"testing"
++)
++
++func TestReceiveOnlyRejectsTransmissionBeforeDeviceAccess(t *testing.T) {
++	for _, tc := range []struct {
++		name string
++		opt  options
++	}{
++		{"SMS recipient", options{receiveOnly: true, sendTo: "+15551234567"}},
++		{"SMS text", options{receiveOnly: true, sendText: "synthetic"}},
++		{"USSD", options{receiveOnly: true, ussdCode: "*123#"}},
++		{"SIM bridge", options{receiveOnly: true, ccidTCPListen: "127.0.0.1:9999"}},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			err := run(tc.opt)
++			if err == nil || !strings.Contains(err.Error(), "receive-only mode forbids") {
++				t.Fatalf("expected pre-device rejection, got %v", err)
++			}
++		})
++	}
++}

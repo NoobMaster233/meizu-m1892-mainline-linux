@@ -1,0 +1,486 @@
+--- a/src/mm-sms-part.h
++++ b/src/mm-sms-part.h
+@@ -46,6 +46,10 @@
+ typedef struct _MMSmsPart MMSmsPart;
+ 
+ #define SMS_PART_INVALID_INDEX G_MAXUINT
++#define MM_M1892_IWLAN_SMS_CONTEXT 2
++
++const gchar *mm_sms_part_get_iwlan_queue_path (MMSmsPart *self);
++void mm_sms_part_set_iwlan_queue_path (MMSmsPart *self, const gchar *path);
+ 
+ #define MM_SMS_PART_IS_3GPP(part)                                       \
+     (mm_sms_part_get_pdu_type (part) >= MM_SMS_PDU_TYPE_DELIVER &&      \
+--- a/src/mm-sms-part.c
++++ b/src/mm-sms-part.c
+@@ -35,6 +35,7 @@
+     gchar *discharge_timestamp;
+     gchar *number;
+     gchar *text;
++    gchar *iwlan_queue_path;
+     MMSmsEncoding encoding;
+     GByteArray *data;
+     gint  class;
+@@ -63,6 +64,7 @@
+     g_free (self->smsc);
+     g_free (self->number);
+     g_free (self->text);
++    g_free (self->iwlan_queue_path);
+     if (self->data)
+         g_byte_array_unref (self->data);
+     g_slice_free (MMSmsPart, self);
+@@ -101,6 +103,8 @@
+     }
+ 
+ PART_GET_FUNC (guint, index)
++PART_GET_FUNC (const gchar *, iwlan_queue_path)
++PART_SET_TAKE_STR_FUNC (iwlan_queue_path)
+ PART_SET_FUNC (guint, index)
+ PART_GET_FUNC (MMSmsPduType, pdu_type)
+ PART_SET_FUNC (MMSmsPduType, pdu_type)
+--- a/src/mm-base-sms.c
++++ b/src/mm-base-sms.c
+@@ -426,6 +426,13 @@
+         return;
+     }
+ 
++    if (mm_base_sms_get_storage_context (ctx->self) == MM_M1892_IWLAN_SMS_CONTEXT) {
++        mm_dbus_method_invocation_return_error_literal (ctx->invocation, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
++                                                        "Wi-Fi SMS cannot be stored on a modem or SIM");
++        handle_store_context_free (ctx);
++        return;
++    }
++
+     mm_obj_info (ctx->self, "processing user request to store SMS message in storage '%s'...",
+                  mm_sms_storage_get_string (ctx->storage));
+ 
+@@ -683,7 +690,23 @@
+ {
+     gchar *path;
+ 
+-    path = g_strdup_printf (MM_DBUS_SMS_PREFIX "/%d", self->priv->dbus_id);
++    if (self->priv->parts && mm_base_sms_get_storage_context (self) == MM_M1892_IWLAN_SMS_CONTEXT &&
++        mm_sms_part_get_iwlan_queue_path (self->priv->parts->data)) {
++        MMSmsPart *part = self->priv->parts->data;
++
++        if (mm_sms_part_should_concat (part))
++            path = g_strdup_printf (MM_DBUS_SMS_PREFIX "/m1892wifi_m_%u_%u",
++                                    mm_sms_part_get_concat_reference (part), self->priv->dbus_id);
++        else {
++            g_autofree gchar *file = g_path_get_basename (mm_sms_part_get_iwlan_queue_path (part));
++            gchar *suffix = strchr (file, '.');
++
++            if (suffix)
++                *suffix = '\0';
++            path = g_strdup_printf (MM_DBUS_SMS_PREFIX "/m1892wifi_s_%s", file);
++        }
++    } else
++        path = g_strdup_printf (MM_DBUS_SMS_PREFIX "/%d", self->priv->dbus_id);
+     g_object_set (self,
+                   MM_BASE_SMS_PATH, path,
+                   NULL);
+--- a/src/mm-sms-list.c
++++ b/src/mm-sms-list.c
+@@ -19,6 +19,7 @@
+ #include <unistd.h>
+ #include <string.h>
+ #include <ctype.h>
++#include <glib/gstdio.h>
+ 
+ #include <ModemManager.h>
+ #define _LIBMM_INSIDE_MM
+@@ -135,22 +136,13 @@
+ }
+ 
+ static void
+-delete_ready (MMBaseSms *sms,
+-              GAsyncResult *res,
+-              GTask *task)
++delete_complete (MMBaseSms *sms,
++                 GTask *task)
+ {
+     MMSmsList *self;
+     const gchar *path;
+-    GError *error = NULL;
+     GList *l;
+ 
+-    if (!mm_base_sms_delete_finish (sms, res, &error)) {
+-        /* We report the error */
+-        g_task_return_error (task, error);
+-        g_object_unref (task);
+-        return;
+-    }
+-
+     self = g_task_get_source_object (task);
+     path = g_task_get_task_data (task);
+     /* The SMS was properly deleted, we now remove it from our list */
+@@ -175,6 +167,48 @@
+     g_object_unref (task);
+ }
+ 
++static void
++delete_ready (MMBaseSms *sms,
++              GAsyncResult *res,
++              GTask *task)
++{
++    GError *error = NULL;
++
++    if (!mm_base_sms_delete_finish (sms, res, &error)) {
++        g_task_return_error (task, error);
++        g_object_unref (task);
++        return;
++    }
++    delete_complete (sms, task);
++}
++
++static gboolean
++acknowledge_iwlan_sms (MMBaseSms *sms, GError **error)
++{
++    GList *l;
++
++    /* Save only tombstones. A crash between the marker and unlink cannot
++     * redeliver a part whose consumer has already persisted the message. */
++    for (l = mm_base_sms_get_parts (sms); l; l = l->next) {
++        const gchar *path = mm_sms_part_get_iwlan_queue_path (l->data);
++        g_autofree gchar *done = NULL;
++
++        if (!path || !g_str_has_suffix (path, ".pdu")) {
++            g_set_error (error, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
++                         "Missing owner Wi-Fi SMS queue receipt");
++            return FALSE;
++        }
++        done = g_strconcat (path, ".done", NULL);
++        if (!g_file_set_contents_full (done, "", 0,
++                                       G_FILE_SET_CONTENTS_CONSISTENT | G_FILE_SET_CONTENTS_DURABLE,
++                                       0600, error))
++            return FALSE;
++    }
++    for (l = mm_base_sms_get_parts (sms); l; l = l->next)
++        g_unlink (mm_sms_part_get_iwlan_queue_path (l->data));
++    return TRUE;
++}
++
+ void
+ mm_sms_list_delete_sms (MMSmsList *self,
+                         const gchar *sms_path,
+@@ -203,6 +237,19 @@
+     task = g_task_new (self, NULL, callback, user_data);
+     g_task_set_task_data (task, g_strdup (sms_path), g_free);
+ 
++    if (mm_base_sms_get_storage_context (MM_BASE_SMS (l->data)) == MM_M1892_IWLAN_SMS_CONTEXT) {
++        g_autoptr(MMBaseSms) sms = g_object_ref (l->data);
++        GError *error = NULL;
++
++        if (!acknowledge_iwlan_sms (sms, &error)) {
++            g_task_return_error (task, error);
++            g_object_unref (task);
++            return;
++        }
++        delete_complete (sms, task);
++        return;
++    }
++
+     mm_base_sms_delete (MM_BASE_SMS (l->data),
+                         (GAsyncReadyCallback)delete_ready,
+                         task);
+--- a/src/mm-iface-modem-messaging.c
++++ b/src/mm-iface-modem-messaging.c
+@@ -23,6 +23,7 @@
+ #include "mm-error-helpers.h"
+ #include "mm-log-object.h"
+ #include "mm-broadband-modem.h"
++#include "mm-m1892-iwlan-sms.h"
+ 
+ #define SUPPORT_CHECKED_TAG "messaging-support-checked-tag"
+ #define SUPPORTED_TAG       "messaging-supported-tag"
+@@ -1035,6 +1036,9 @@
+                           G_CALLBACK (sms_deleted),
+                           ctx->skeleton);
+ 
++        /* The software inbox uses this list but does not depend on the
++         * modem's SMS storage setup or unsolicited WMS event enabling. */
++        mm_m1892_iwlan_sms_watch (self);
+         g_object_unref (list);
+ 
+         ctx->step++;
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -349,6 +349,7 @@
+   'mm-iface-modem-firmware.c',
+   'mm-iface-modem-location.c',
+   'mm-iface-modem-messaging.c',
++  'mm-m1892-iwlan-sms.c',
+   'mm-iface-modem-oma.c',
+   'mm-iface-modem-sar.c',
+   'mm-iface-modem-signal.c',
+--- a/src/tests/test-sms-list.c
++++ b/src/tests/test-sms-list.c
+@@ -14,6 +14,7 @@
+  */
+ 
+ #include <glib.h>
++#include <glib/gstdio.h>
+ #include <glib-object.h>
+ #include <string.h>
+ #include <stdio.h>
+@@ -162,6 +163,54 @@
+     g_object_unref (list);
+ }
+ 
++static void
++iwlan_deleted (MMSmsList *list, GAsyncResult *result, GMainLoop *loop)
++{
++    GError *error = NULL;
++
++    g_assert_true (mm_sms_list_delete_sms_finish (list, result, &error));
++    g_assert_no_error (error);
++    g_main_loop_quit (loop);
++}
++
++static void
++test_iwlan_software_receipt (void)
++{
++    static const gchar *basename = "0123456789abcdef0123456789abcdef.pdu";
++    g_autoptr(GError) error = NULL;
++    g_autofree gchar *dir = g_dir_make_tmp ("mm-iwlan-queue-test-XXXXXX", &error);
++    g_autofree gchar *pending = g_build_filename (dir, basename, NULL);
++    g_autofree gchar *done = g_strconcat (pending, ".done", NULL);
++    g_autoptr(GMainLoop) loop = g_main_loop_new (NULL, FALSE);
++    g_autoptr(MMSmsList) list = mm_sms_list_new (NULL);
++    MMBaseSms *sms;
++    MMSmsPart *part;
++
++    g_assert_no_error (error);
++    g_assert_true (g_file_set_contents (pending, "test", 4, &error));
++    g_assert_no_error (error);
++    part = mm_sms_part_new (SMS_PART_INVALID_INDEX, MM_SMS_PDU_TYPE_DELIVER);
++    mm_sms_part_set_number (part, "+12025550187");
++    mm_sms_part_set_text (part, "Synthetic Wi-Fi SMS test");
++    mm_sms_part_set_timestamp (part, "2026-12-05T09:40:00Z");
++    mm_sms_part_set_iwlan_queue_path (part, pending);
++    sms = MM_BASE_SMS (g_object_new (MM_TYPE_BASE_SMS, MM_BASE_SMS_IS_3GPP, TRUE, NULL));
++    mm_base_sms_set_storage_context (sms, MM_M1892_IWLAN_SMS_CONTEXT);
++    g_assert_true (mm_sms_list_take_part (list, sms, part, MM_SMS_STATE_RECEIVED, MM_SMS_STORAGE_UNKNOWN, &error));
++    g_assert_no_error (error);
++    g_assert_cmpuint (mm_sms_list_get_count (list), ==, 1);
++    g_assert_true (g_str_has_suffix (mm_base_sms_get_path (sms), "/m1892wifi_s_0123456789abcdef0123456789abcdef"));
++
++    mm_sms_list_delete_sms (list, mm_base_sms_get_path (sms), (GAsyncReadyCallback) iwlan_deleted, loop);
++    g_main_loop_run (loop);
++    g_assert_cmpuint (mm_sms_list_get_count (list), ==, 0);
++    g_assert_false (g_file_test (pending, G_FILE_TEST_EXISTS));
++    g_assert_true (g_file_test (done, G_FILE_TEST_IS_REGULAR));
++    g_object_unref (sms);
++    g_unlink (done);
++    g_rmdir (dir);
++}
++
+ int main (int argc, char **argv)
+ {
+     setlocale (LC_ALL, "");
+@@ -171,6 +220,7 @@
+     g_test_add_func ("/MM/SMS/3GPP/sms-list/zero-index", test_mbim_multipart_zero_index);
+     g_test_add_func ("/MM/SMS/3GPP/sms-list/mbim-multipart-unstored", test_mbim_multipart_unstored);
+     g_test_add_func ("/MM/SMS/3GPP/sms-list/subscription-namespace", test_subscription_namespace);
++    g_test_add_func ("/MM/SMS/3GPP/sms-list/iwlan-software-receipt", test_iwlan_software_receipt);
+ 
+     return g_test_run ();
+ }
+--- /dev/null
++++ b/src/mm-m1892-iwlan-sms.c
+@@ -0,0 +1,183 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#include <config.h>
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#include <string.h>
++#include <glib/gstdio.h>
++
++#include "mm-m1892-iwlan-sms.h"
++#include "mm-base-modem.h"
++#include "mm-broadband-modem.h"
++#include "mm-log-object.h"
++#include "mm-sms-part-3gpp.h"
++#include "mm-sms-list.h"
++
++#define INBOX "/var/lib/m1892-iwlan-sms"
++
++typedef struct {
++    GWeakRef modem;
++    GFileMonitor *monitor;
++    GHashTable *loaded;
++} Receiver;
++
++static void
++receiver_free (Receiver *r)
++{
++    g_signal_handlers_disconnect_by_data (r->monitor, r);
++    g_file_monitor_cancel (r->monitor);
++    g_object_unref (r->monitor);
++    g_weak_ref_clear (&r->modem);
++    g_hash_table_unref (r->loaded);
++    g_free (r);
++}
++
++static gboolean
++supported_device (MMBaseModem *modem)
++{
++    g_autofree gchar *model = NULL;
++
++    /* The native QRTR/IPA modem is grouped by its udev device UID. It
++     * may have no single physical sysfs path at all. */
++    return geteuid () == 0 &&
++           !g_strcmp0 (mm_base_modem_get_device (modem), "qcom-soc") &&
++           !g_strcmp0 (mm_base_modem_get_plugin (modem), "qcom-soc") &&
++           g_file_get_contents ("/proc/device-tree/model", &model, NULL, NULL) &&
++           !g_strcmp0 (model, "Meizu 16th Plus (M1892)");
++}
++
++static gboolean
++valid_name (const gchar *name)
++{
++    guint i;
++
++    if (!name || strlen (name) != 36 || strcmp (name + 32, ".pdu") != 0)
++        return FALSE;
++    for (i = 0; i < 32; i++) {
++        if (!g_ascii_isdigit (name[i]) && (name[i] < 'a' || name[i] > 'f'))
++            return FALSE;
++    }
++    return TRUE;
++}
++
++static void
++ingest (Receiver *r, const gchar *name)
++{
++    g_autoptr(GObject) modem = NULL;
++    g_autofree gchar *path = NULL;
++    g_autofree gchar *done = NULL;
++    g_autofree gchar *digest = NULL;
++    guint8 pdu[512];
++    gssize length;
++    gint fd;
++    struct stat st;
++    MMSmsPart *part;
++    MMBaseSms *sms;
++
++    if (!valid_name (name) || g_hash_table_contains (r->loaded, name))
++        return;
++    modem = g_weak_ref_get (&r->modem);
++    if (!modem)
++        return;
++    path = g_build_filename (INBOX, name, NULL);
++    done = g_strconcat (path, ".done", NULL);
++    if (g_file_test (done, G_FILE_TEST_EXISTS))
++        return;
++
++    fd = g_open (path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0);
++    if (fd < 0)
++        return;
++    if (fstat (fd, &st) || !S_ISREG (st.st_mode) || st.st_uid != 0 ||
++        (st.st_mode & 0777) != 0600 || st.st_size < 2 ||
++        st.st_size > (off_t) sizeof (pdu)) {
++        close (fd);
++        return;
++    }
++    length = read (fd, pdu, sizeof (pdu));
++    close (fd);
++    if (length != st.st_size || pdu[0] != 0)
++        return;
++    digest = g_compute_checksum_for_data (G_CHECKSUM_SHA256, pdu + 1, length - 1);
++    if (strncmp (digest, name, 32))
++        return;
++    part = mm_sms_part_3gpp_new_from_binary_pdu (SMS_PART_INVALID_INDEX, pdu, length, modem, FALSE, NULL);
++    if (!part)
++        return;
++    if (mm_sms_part_get_pdu_type (part) != MM_SMS_PDU_TYPE_DELIVER ||
++        !mm_sms_part_get_number (part) || !mm_sms_part_get_text (part) ||
++        mm_sms_part_get_data (part)) {
++        mm_sms_part_free (part);
++        return;
++    }
++
++    sms = mm_broadband_modem_create_sms (MM_BROADBAND_MODEM (modem));
++    mm_base_sms_set_storage_context (sms, MM_M1892_IWLAN_SMS_CONTEXT);
++    mm_sms_part_set_iwlan_queue_path (part, path);
++    if (mm_iface_modem_messaging_take_part (MM_IFACE_MODEM_MESSAGING (modem),
++                                           sms, part, MM_SMS_STATE_RECEIVED,
++                                           MM_SMS_STORAGE_UNKNOWN, NULL))
++        g_hash_table_add (r->loaded, g_strdup (name));
++}
++
++static void
++changed (GFileMonitor *monitor, GFile *file, GFile *other,
++         GFileMonitorEvent event, Receiver *r)
++{
++    g_autofree gchar *name = NULL;
++
++    if (event == G_FILE_MONITOR_EVENT_DELETED || event == G_FILE_MONITOR_EVENT_MOVED_OUT ||
++        event == G_FILE_MONITOR_EVENT_RENAMED || event == G_FILE_MONITOR_EVENT_MOVED) {
++        name = g_file_get_basename (file);
++        g_hash_table_remove (r->loaded, name);
++        g_clear_pointer (&name, g_free);
++    }
++    if (event == G_FILE_MONITOR_EVENT_RENAMED || event == G_FILE_MONITOR_EVENT_MOVED)
++        file = other;
++    else if (event != G_FILE_MONITOR_EVENT_CREATED && event != G_FILE_MONITOR_EVENT_MOVED_IN &&
++             event != G_FILE_MONITOR_EVENT_CHANGES_DONE_HINT)
++        return;
++    if (file) {
++        name = g_file_get_basename (file);
++        ingest (r, name);
++    }
++}
++
++void
++mm_m1892_iwlan_sms_watch (MMIfaceModemMessaging *self)
++{
++    struct stat st;
++    g_autoptr(MMSmsList) list = NULL;
++    g_autoptr(GDir) dir = NULL;
++    g_autoptr(GFile) path = NULL;
++    const gchar *name;
++    Receiver *r;
++    GFileMonitor *monitor;
++
++    if (lstat (INBOX, &st) || !S_ISDIR (st.st_mode) || st.st_uid != 0 || (st.st_mode & 0777) != 0700)
++        return;
++    if (!supported_device (MM_BASE_MODEM (self))) {
++        mm_obj_info (self, "Wi-Fi SMS queue ignored on a non-target modem");
++        return;
++    }
++    g_object_get (self, MM_IFACE_MODEM_MESSAGING_SMS_LIST, &list, NULL);
++    if (!list || g_object_get_data (G_OBJECT (list), "m1892-iwlan-sms-receiver"))
++        return;
++    path = g_file_new_for_path (INBOX);
++    monitor = g_file_monitor_directory (path, G_FILE_MONITOR_WATCH_MOVES, NULL, NULL);
++    if (!monitor) {
++        mm_obj_warn (self, "cannot monitor the private Wi-Fi SMS receive queue");
++        return;
++    }
++    r = g_new0 (Receiver, 1);
++    g_weak_ref_init (&r->modem, G_OBJECT (self));
++    r->monitor = monitor;
++    r->loaded = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
++    g_object_set_data_full (G_OBJECT (list), "m1892-iwlan-sms-receiver", r, (GDestroyNotify) receiver_free);
++    g_signal_connect (monitor, "changed", G_CALLBACK (changed), r);
++    dir = g_dir_open (INBOX, 0, NULL);
++    if (dir) {
++        while ((name = g_dir_read_name (dir)))
++            ingest (r, name);
++    }
++    mm_obj_info (self, "native M1892 Wi-Fi SMS intake active");
++}
+--- /dev/null
++++ b/src/mm-m1892-iwlan-sms.h
+@@ -0,0 +1,9 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef MM_M1892_IWLAN_SMS_H
++#define MM_M1892_IWLAN_SMS_H
++
++#include "mm-iface-modem-messaging.h"
++
++void mm_m1892_iwlan_sms_watch (MMIfaceModemMessaging *self);
++
++#endif

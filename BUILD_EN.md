@@ -2,45 +2,56 @@
 
 [简体中文](BUILD.md) | English
 
-This branch provides Debian integration and shared kernel source. **Source
-contracts and individual components can be checked, but a complete flashable
-Debian bundle cannot yet be rebuilt from a public clone alone.** Legacy local
-Boot/Recovery inputs and runtime dependencies still need fully public acquisition
-or build paths.
+For a first flash, use the [prebuilt installer](PACKAGE_INSTALL_EN.md). This
+page is for rebuilding the December maintenance components or developing the port.
 
 ```sh
-git clone --branch codex/debian13-plasma-mobile \
-  https://github.com/NoobMaster233/meizu-m1892-mainline-linux.git
+git clone --branch debian13-2026.12-preview.2 https://github.com/NoobMaster233/meizu-m1892-mainline-linux.git
 cd meizu-m1892-mainline-linux
 python3 tools/verify-source.py .
 sh tools/check-source.sh
 ```
 
-These checks cover the source manifest, privacy patterns, configuration policy,
-shell syntax, account states and partition geometry. They do not flash a phone
-or establish fresh-image hardware acceptance.
+The source checks use Linux/WSL, Git, Python 3, Bash, util-linux and
+systemd-sysusers. The local account tests use unprivileged user namespaces.
+The branch also runs these checks in the `Debian source contract` GitHub Actions
+workflow.
 
-Source checks require Linux/WSL, Git, Python 3, Bash, common GNU tools, util-linux
-`unshare` and systemd's `systemd-sysusers`. Account tests create test accounts only
-inside isolated user namespaces, so the host must permit unprivileged user
-namespaces. An `unprivileged-userns` failure indicates a host policy restriction;
-use this branch's GitHub Actions checks rather than changing the phone or globally
-disabling host security policy.
+## Rebuild the maintenance components
 
-- `src/debian/`: builders, systemd/desktop configuration, OEM setup, installer and patches.
-- `src/public-release/`: shared kernel, device tree, boot and runtime components with their licenses.
-- `SOURCE-MANIFEST.sha256`: hashes of this public source snapshot.
-- `.github/workflows/source-contract.yml`: device-independent source checks.
+Download the source archive and checksums from the [maintenance release](https://github.com/NoobMaster233/meizu-m1892-mainline-linux/releases/tag/debian13-2026.12-preview.2).
+The `upstream/` archives pair with `src/debian/patches/` at this tag.
 
-Kernel components use `src/public-release/scripts/materialize-public-kernel.sh`
-and `build-public-kernel.sh` with their input checks; the accepted toolchain is
-AArch64 GCC 11.4. Debian rootfs builders use pinned snapshots, mmdebstrap and
-native ARM64 or QEMU execution. Native Gamescope/MangoApp builders are under
-`src/debian/scripts/`.
+- **Desktop collector:** Run the [DrKonqi builder](src/debian/scripts/build-drkonqi-pickup.sh)
+  on Debian 13 ARM64 to build the standalone `.deb`.
+- **Communications:** [ModemManager](src/debian/scripts/rebuild-modemmanager-component.sh)
+  and [Spacebar](src/debian/scripts/build-stage5-spacebar.sh) use Debian ARM64
+  build libraries, pinned upstream sources and the patches from this branch.
+  Spacebar uses a verified Debian ARM64 root filesystem tar as its SDK input.
+  ModemManager uses the port's QMI/QRTR development libraries.
+  The [IMS builder](src/debian/scripts/build-vowifi-receive-component.sh) runs
+  the tests, race checks and vet before building its ARM64 binary with Go 1.27.4.
+- **Power:** Apply the [charge threshold patch](src/debian/maintenance/power/pmi8998-m1892-native-charge-thresholds.patch)
+  followed by the [charging status patch](src/debian/maintenance/power/pmi8998-m1892-charge-status-readback.patch)
+  when building your M1892 kernel.
+- **Recovery:** The [initramfs filesystem checker build](src/debian/scripts/build-initramfs-fsck-runtime.sh)
+  and the [Boot derivation tool](src/debian/scripts/derive-filesystem-check-boot.py)
+  work with the matching recovery, boot and module inputs.
 
-A complete image also requires sensor/media packages, Plasma Settings, IMS/audio
-runtimes, matching modules, boot inputs and owner-local firmware. Some assemblers
-still require legacy artifact hashes. No end-to-end image command sequence is
-claimed yet. Do not remove checks, forge metadata or publish private inputs to
-force a build through. Use a matching complete build/installation release when
-one becomes available.
+For example, from the source checkout, set `INPUTS` to the extracted
+`upstream/` and `OUT` to an existing parent directory on a native Linux
+filesystem. Use absolute paths:
+
+```sh
+sh src/debian/scripts/rebuild-modemmanager-component.sh "$INPUTS/modemmanager-d776ea3.tar.gz" "$OUT/modemmanager"
+sh src/debian/scripts/build-stage5-spacebar.sh /path/to/debian-arm64-base.tar "$INPUTS/spacebar-ba754af.tar.gz" "$OUT/spacebar"
+sh src/debian/scripts/build-vowifi-receive-component.sh "$INPUTS/ims-go-aa8ca85-sms-source.tar.gz" "$OUT/ims"
+sh src/debian/scripts/build-drkonqi-pickup.sh "$OUT/drkonqi"
+```
+
+Give each component a new output directory. Put the matching `.sha256` beside
+the Debian base tar for Spacebar. Build ModemManager and DrKonqi on ARM64 Debian.
+
+The shared kernel, device tree and builders are under `src/public-release/`.
+For a first Debian installation, use the matching complete ZIP. Its installer
+reads the required stock firmware locally from the phone.

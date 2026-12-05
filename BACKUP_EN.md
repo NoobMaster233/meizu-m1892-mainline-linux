@@ -24,11 +24,11 @@ that it is your M1892. Stop on missing aliases, permission failures or errors;
 never guess numeric partition names. Use a backup directory that does not exist:
 
 ```powershell
-.\adb.exe shell "su -c 'test ! -e /sdcard/M1892-backup-before-linux && mkdir /sdcard/M1892-backup-before-linux'"
-.\adb.exe shell "su -c 'dd if=/dev/block/bootdevice/by-name/boot of=/sdcard/M1892-backup-before-linux/original-boot.img bs=4M'"
-.\adb.exe shell "su -c 'dd if=/dev/block/bootdevice/by-name/recovery of=/sdcard/M1892-backup-before-linux/original-recovery.img bs=4M'"
 if (Test-Path .\M1892-backup-before-linux) { throw 'Choose a new computer backup directory' }
+.\adb.exe shell "su -c 'mkdir /sdcard/M1892-backup-before-linux && dd if=/dev/block/bootdevice/by-name/boot of=/sdcard/M1892-backup-before-linux/original-boot.img bs=4M && dd if=/dev/block/bootdevice/by-name/recovery of=/sdcard/M1892-backup-before-linux/original-recovery.img bs=4M'"
+if ($LASTEXITCODE -ne 0) { throw 'Backup incomplete; check the output and use a new directory' }
 .\adb.exe pull /sdcard/M1892-backup-before-linux .\M1892-backup-before-linux
+if ($LASTEXITCODE -ne 0) { throw 'Backup transfer was incomplete' }
 .\adb.exe shell "su -c 'sha256sum /sdcard/M1892-backup-before-linux/original-boot.img /sdcard/M1892-backup-before-linux/original-recovery.img'"
 Get-FileHash -Algorithm SHA256 .\M1892-backup-before-linux\*.img
 ```
@@ -44,11 +44,15 @@ is not a backup.
 In the phone's ordinary-user terminal, use your own password for `sudo`:
 
 ```sh
-mkdir "$HOME/M1892-backup-before-linux"
-sudo dd if=/dev/disk/by-partlabel/boot of="$HOME/M1892-backup-before-linux/original-boot.img" bs=4M status=progress
-sudo dd if=/dev/disk/by-partlabel/recovery of="$HOME/M1892-backup-before-linux/original-recovery.img" bs=4M status=progress
-sudo chown -R "$(id -u):$(id -g)" "$HOME/M1892-backup-before-linux"
-sha256sum "$HOME/M1892-backup-before-linux/"*.img
+(
+  set -eu
+  backup="$HOME/M1892-backup-before-linux"
+  mkdir -m 0700 -- "$backup"
+  sudo dd if=/dev/disk/by-partlabel/boot of="$backup/original-boot.img" bs=4M status=progress
+  sudo dd if=/dev/disk/by-partlabel/recovery of="$backup/original-recovery.img" bs=4M status=progress
+  sudo chown "$(id -u):$(id -g)" "$backup/original-boot.img" "$backup/original-recovery.img"
+  sha256sum "$backup/original-boot.img" "$backup/original-recovery.img"
+)
 ```
 
 Copy the whole directory to the computer through your configured SSH/SFTP or

@@ -1,0 +1,80 @@
+M1892: report settled PMI8998 charge state instead of stale gauge cache
+
+Apply after pmi8998-m1892-native-charge-thresholds.patch. The hardware charge
+permission bit is authoritative during inhibit; the fuel gauge reads the
+charger on demand and refreshes user-space notifications once after events.
+
+--- a/drivers/power/supply/pmi8998_fg.c
++++ b/drivers/power/supply/pmi8998_fg.c
+@@ -329,6 +329,15 @@
+ 
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_STATUS:
++		/* A charger event may precede the actual SMB2 state transition. */
++		if (chip->charge_control) {
++			ret = power_supply_get_property(chip->chg_psy,
++							POWER_SUPPLY_PROP_STATUS,
++							val);
++			if (ret)
++				val->intval = POWER_SUPPLY_STATUS_UNKNOWN;
++			return 0;
++		}
+ 		/* Get status from charger if available */
+ 		if (chip->chg_psy &&
+ 		    chip->status != POWER_SUPPLY_STATUS_UNKNOWN) {
+@@ -661,14 +670,20 @@
+ 	int ret;
+ 
+ 	if (psy == chip->chg_psy) {
+-		ret = power_supply_get_property(psy,
+-						POWER_SUPPLY_PROP_STATUS, &propval);
+-		chip->status = ret ? POWER_SUPPLY_STATUS_UNKNOWN : propval.intval;
++		if (!chip->charge_control) {
++			ret = power_supply_get_property(psy,
++							POWER_SUPPLY_PROP_STATUS, &propval);
++			chip->status = ret ? POWER_SUPPLY_STATUS_UNKNOWN : propval.intval;
++		}
+ 		pmi8998_fg_refresh_thresholds(chip);
+ 
+ 		power_supply_changed(chip->batt_psy);
+ 
+-		if (chip->status == POWER_SUPPLY_STATUS_UNKNOWN) {
++		if (chip->charge_control) {
++			/* Refresh listeners once after the SMB2 state machine settles. */
++			mod_delayed_work(system_wq, &chip->status_changed_work,
++					 msecs_to_jiffies(1000));
++		} else if (chip->status == POWER_SUPPLY_STATUS_UNKNOWN) {
+ 			/*
+ 			 * REVISIT: Find better solution or remove current-based
+ 			 * status checking once checking is properly implemented
+--- a/drivers/power/supply/qcom_smbx.c
++++ b/drivers/power/supply/qcom_smbx.c
+@@ -357,6 +357,8 @@
+ 	return !!(val & mask);
+ }
+ 
++static int smb_get_charge_behaviour(struct smb_chip *chip, int *val);
++
+ static int smb_get_prop_status(struct smb_chip *chip, int *val)
+ {
+ 	u32 stat;
+@@ -369,6 +371,19 @@
+ 		return rc;
+ 	}
+ 
++	if (chip->charge_control) {
++		int behaviour;
++
++		rc = smb_get_charge_behaviour(chip, &behaviour);
++		if (rc)
++			return rc;
++		/* Reflect an explicit inhibit even before CHGR_STATUS settles. */
++		if (behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE) {
++			*val = POWER_SUPPLY_STATUS_NOT_CHARGING;
++			return 0;
++		}
++	}
++
+ 	rc = regmap_read(chip->regmap,
+ 			      chip->base + BATTERY_CHARGER_STATUS_1, &stat);
+ 	if (rc < 0) {

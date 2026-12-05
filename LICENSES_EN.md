@@ -11,6 +11,13 @@ KDE, Mesa, PipeWire, ModemManager, libqmi, callaudiod, 81voltd, qcom-imsd, Games
 and MangoHud retain their respective upstream licenses. Shared license texts are
 under `src/public-release/licenses/`; builders pin upstream sources and revisions.
 
-This snapshot provides source only. It includes no software binary packages,
-vendor firmware, unique device data, games, media or application accounts. Source
-licenses grant no redistribution rights to that third-party content.
+The maintenance release provides standalone desktop and communications
+components. The desktop package includes its license under
+`/usr/share/doc/m1892-drkonqi-pickup/copyright`; the communications archive
+includes licenses and copyright notices under `licenses/`. The companion
+source archive contains the pinned upstream sources. Patches and build recipes
+are in this branch.
+
+The full installer imports stock firmware locally from the target phone. Unique
+device data, private configurations, games, media and application accounts
+remain with their owners.

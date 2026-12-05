@@ -1,0 +1,129 @@
+--- a/config.go
++++ b/config.go
+@@ -56,17 +56,20 @@
+ }
+ 
+ type ServiceConfig struct {
+-	Transport             string
+-	PrivateIdentity       string
+-	PublicIdentity        string
+-	HomeDomain            string
+-	PhoneContextDomain    string
+-	USSDLanguage          string
+-	USSDDomain            string
+-	UserAgent             string
+-	AccessNetworkInfo     string
+-	WLANNodeID            string
+-	RegisterExpires       time.Duration
++	Transport          string
++	PrivateIdentity    string
++	PublicIdentity     string
++	HomeDomain         string
++	PhoneContextDomain string
++	USSDLanguage       string
++	USSDDomain         string
++	UserAgent          string
++	AccessNetworkInfo  string
++	WLANNodeID         string
++	RegisterExpires    time.Duration
++	// MaxRegisterExpires optionally limits any registration retry raised by
++	// a network Min-Expires response. Zero keeps ordinary negotiation.
++	MaxRegisterExpires    time.Duration
+ 	AuthAlgorithm         string
+ 	RegistrationRetryBase time.Duration
+ 	RegistrationRetryMax  time.Duration
+@@ -357,6 +360,9 @@
+ 	if c.RegisterExpires == 0 {
+ 		c.RegisterExpires = 600000 * time.Second
+ 	}
++	if c.MaxRegisterExpires < 0 || (c.MaxRegisterExpires > 0 && c.RegisterExpires > c.MaxRegisterExpires) {
++		return ServiceConfig{}, errors.New("normalizing ims config: configured registration exceeds lease cap")
++	}
+ 	if c.USSDDomain == "" {
+ 		c.USSDDomain = string(imsussd.DomainIMS)
+ 	}
+--- a/ims.go
++++ b/ims.go
+@@ -154,6 +154,7 @@
+ 		AccessNetworkInfo:         cfg.AccessNetworkInfo,
+ 		WLANNodeID:                cfg.WLANNodeID,
+ 		RegisterExpires:           cfg.RegisterExpires,
++		MaxRegisterExpires:        cfg.MaxRegisterExpires,
+ 		IMEI:                      cfg.IMEI,
+ 		AuthAlgorithm:             cfg.AuthAlgorithm,
+ 		DeregisterOwnContact:      cfg.DeregisterOwnContactOnClose,
+--- a/ims/registration/registrar.go
++++ b/ims/registration/registrar.go
+@@ -45,6 +45,7 @@
+ 	AccessSecurityEstablished bool
+ 	WLANNodeID                string
+ 	RegisterExpires           time.Duration
++	MaxRegisterExpires        time.Duration
+ 	IMEI                      string
+ 	AuthAlgorithm             string
+ 	// DeregisterOwnContact restricts de-registration to this flow's Contact.
+--- a/ims/registration/response.go
++++ b/ims/registration/response.go
+@@ -121,7 +121,11 @@
+ 	if err != nil {
+ 		return err
+ 	}
+-	s.setRegisterExpires(max(s.currentRegisterExpires(), time.Duration(minExpires)*time.Second))
++	required := max(s.currentRegisterExpires(), time.Duration(minExpires)*time.Second)
++	if s.cfg.MaxRegisterExpires > 0 && required > s.cfg.MaxRegisterExpires {
++		return fmt.Errorf("network minimum registration lease %s exceeds observation cap %s", required, s.cfg.MaxRegisterExpires)
++	}
++	s.setRegisterExpires(required)
+ 	*adjusted = true
+ 	return nil
+ }
+--- a/examples/main.go
++++ b/examples/main.go
+@@ -271,6 +271,10 @@
+ 	if opt.ipv4PDN {
+ 		pdnType = tunnel.PDNTypeIPv4
+ 	}
++	var maxLease time.Duration
++	if opt.receiveWindow > 0 && opt.expires > 0 {
++		maxLease = opt.expires
++	}
+ 	cfg := &ims.Config{
+ 		Carriers: profiles, WFC: wfc,
+ 		Logger: slog.Default(),
+@@ -301,6 +305,7 @@
+ 			AccessNetworkInfo:           opt.pani,
+ 			WLANNodeID:                  opt.wlanNodeID,
+ 			RegisterExpires:             opt.expires,
++			MaxRegisterExpires:          maxLease,
+ 			DeregisterOwnContactOnClose: opt.receiveWindow > 0,
+ 			SIPServerPort:               opt.sipPort,
+ 			SIPTimers:                   sipTimersFromOptions(opt),
+--- /dev/null
++++ b/ims/registration/lease_cap_test.go
+@@ -0,0 +1,26 @@
++package registration
++
++import (
++	"testing"
++	"time"
++
++	"github.com/damonto/ims-go/ims/sip"
++)
++
++func TestMinExpiresDoesNotExtendBoundedObservationLease(t *testing.T) {
++	resp := sip.NewResponse(sipStatusIntervalTooBrief, "Interval Too Brief")
++	resp.Headers.Add("Min-Expires", "3600")
++
++	reg := &Registrar{cfg: Config{
++		RegisterExpires:    600 * time.Second,
++		MaxRegisterExpires: 600 * time.Second,
++	}}
++	adjusted := false
++	if err := reg.adjustRegisterExpiresFrom423(resp, &adjusted); err == nil || adjusted || reg.currentRegisterExpires() != 600*time.Second {
++		t.Fatalf("capped retry: got expires %v, adjusted %v, err %v", reg.currentRegisterExpires(), adjusted, err)
++	}
++	reg.cfg.MaxRegisterExpires = 0
++	if err := reg.adjustRegisterExpiresFrom423(resp, &adjusted); err != nil || !adjusted || reg.currentRegisterExpires() != time.Hour {
++		t.Fatalf("default retry: got expires %v, adjusted %v, err %v", reg.currentRegisterExpires(), adjusted, err)
++	}
++}

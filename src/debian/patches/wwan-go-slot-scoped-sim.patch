@@ -1,0 +1,272 @@
+diff --git a/qcom/client.go b/qcom/client.go
+index 2a9bbbd..cf1487f 100644
+--- a/qcom/client.go
++++ b/qcom/client.go
+@@ -29,6 +29,7 @@ type Client struct {
+ 	wmsMu              sync.Mutex
+ 	transport          Transport
+ 	slot               uint8
++	requireActiveSlot  bool
+ 	logicalSlot        atomic.Uint32
+ 	catService         ServiceType
+ 	clientIDs          map[ServiceType]uint8
+@@ -70,7 +71,8 @@ type allocatedClientID struct {
+ type Option func(*config)
+ 
+ type config struct {
+-	slot uint8
++	slot              uint8
++	requireActiveSlot bool
+ }
+ 
+ type serviceBoundTransport interface {
+@@ -95,6 +97,12 @@ func WithSlot(slot uint8) Option {
+ 	}
+ }
+ 
++// WithRequireActiveSlot forbids ActivateSlot from switching physical slots or
++// guessing the mapping on firmware without slot-status support.
++func WithRequireActiveSlot() Option {
++	return func(c *config) { c.requireActiveSlot = true }
++}
++
+ // NewClient creates a QCOM QMI client. Service client IDs are allocated on
+ // first use and released by Close.
+ func NewClient(transport Transport, opts ...Option) (*Client, error) {
+@@ -111,8 +119,9 @@ func NewClient(transport Transport, opts ...Option) (*Client, error) {
+ 	}
+ 
+ 	return &Client{
+-		transport: transport,
+-		slot:      cfg.slot,
++		transport:         transport,
++		slot:              cfg.slot,
++		requireActiveSlot: cfg.requireActiveSlot,
+ 	}, nil
+ }
+ 
+diff --git a/qcom/slot.go b/qcom/slot.go
+index 5125871..7011166 100644
+--- a/qcom/slot.go
++++ b/qcom/slot.go
+@@ -18,7 +18,7 @@ const (
+ func (c *Client) ActivateSlot(ctx context.Context) error {
+ 	status, err := c.SlotStatus(ctx)
+ 	if err != nil {
+-		if errors.Is(err, QMIErrorNotSupported) {
++		if errors.Is(err, QMIErrorNotSupported) && !c.requireActiveSlot {
+ 			c.logicalSlot.Store(1)
+ 			return nil
+ 		}
+@@ -32,6 +32,9 @@ func (c *Client) ActivateSlot(ctx context.Context) error {
+ 		c.logicalSlot.Store(uint32(logicalSlot))
+ 		return nil
+ 	}
++	if c.requireActiveSlot {
++		return fmt.Errorf("physical slot %d is inactive; slot switching is forbidden", c.slot)
++	}
+ 	logicalSlot, err = status.firstActiveLogicalSlot()
+ 	if err != nil {
+ 		return fmt.Errorf("activating slot %d: %w", c.slot, err)
+@@ -178,6 +181,12 @@ func (c *Client) Slot() uint8 {
+ 	return c.slot
+ }
+ 
++// LogicalSlot returns the mapping established by ActivateSlot. Zero means the
++// mapping is not known; callers must not interpret it as the primary SIM.
++func (c *Client) LogicalSlot() uint8 {
++	return uint8(c.logicalSlot.Load())
++}
++
+ func (c *Client) activeLogicalSlot() uint8 {
+ 	if slot := uint8(c.logicalSlot.Load()); slot != 0 {
+ 		return slot
+diff --git a/sim/qcom.go b/sim/qcom.go
+index 8bf58f2..66f8b32 100644
+--- a/sim/qcom.go
++++ b/sim/qcom.go
+@@ -321,6 +321,26 @@ func (r *QCOM) fileAttributes(ctx context.Context, file simcard.FileRef) (qc.Fil
+ 
+ func (r *QCOM) files(file simcard.FileRef) ([]qc.File, error) {
+ 	path := qcomFilePath(file)
++	slot, selected, err := r.selectedSessionSlot()
++	if err != nil {
++		return nil, err
++	}
++	if selected {
++		if len(file.AID) == 0 {
++			session, err := qcomCardSession(slot)
++			if err != nil {
++				return nil, err
++			}
++			return []qc.File{{Session: session, Path: path}}, nil
++		}
++		session, err := qcomNonProvisioningSession(slot)
++		if err != nil {
++			return nil, err
++		}
++		// AID-qualified access is scoped to the selected logical slot. Do not
++		// fall back to a global provisioning subscription on an access error.
++		return []qc.File{{Session: session, AID: slices.Clone(file.AID), Path: path}}, nil
++	}
+ 	if len(file.AID) == 0 {
+ 		return []qc.File{{Session: qc.SessionPrimaryGWProvisioning, Path: path}}, nil
+ 	}
+@@ -349,6 +369,21 @@ func (r *QCOM) authRequests(req simcard.AuthenticateRequest) ([]qc.AuthenticateR
+ 	if req.EAPAKA || hasPrefix(req.AID, qcomISIMAIDPrefix) {
+ 		ctx = qc.AuthContextIMSAKA
+ 	}
++	slot, selected, err := r.selectedSessionSlot()
++	if err != nil {
++		return nil, err
++	}
++	if selected {
++		if len(req.AID) == 0 {
++			return nil, errors.New("slot-scoped authentication requires an application AID")
++		}
++		session, err := qcomNonProvisioningSession(slot)
++		if err != nil {
++			return nil, err
++		}
++		return []qc.AuthenticateRequest{{Session: session, AID: slices.Clone(req.AID),
++			Context: ctx, Rand: slices.Clone(req.Rand), AUTN: slices.Clone(req.AUTN)}}, nil
++	}
+ 	if len(req.AID) == 0 {
+ 		return []qc.AuthenticateRequest{{
+ 			Session: qc.SessionPrimaryGWProvisioning,
+@@ -388,6 +423,18 @@ func (r *QCOM) authRequests(req simcard.AuthenticateRequest) ([]qc.AuthenticateR
+ 	}}, nil
+ }
+ 
++func (r *QCOM) selectedSessionSlot() (uint8, bool, error) {
++	if slot := r.client.LogicalSlot(); slot != 0 {
++		return slot, true, nil
++	}
++	// Keep the historical unactivated primary-reader API. A non-primary
++	// physical slot must first have a positively verified logical mapping.
++	if r.client.Slot() == 1 {
++		return 1, false, nil
++	}
++	return 0, false, errors.New("non-primary SIM requires ActivateSlot before file access or authentication")
++}
++
+ func qcomFilePath(file simcard.FileRef) []byte {
+ 	if len(file.AID) != 0 {
+ 		return joinBytes(masterFile, qcomCurrentADF, file.Path)
+diff --git a/sim/qcom_slot_safety_test.go b/sim/qcom_slot_safety_test.go
+new file mode 100644
+index 0000000..7778f2f
+--- /dev/null
++++ b/sim/qcom_slot_safety_test.go
+@@ -0,0 +1,111 @@
++package sim
++
++import (
++	"context"
++	"encoding/binary"
++	"errors"
++	"slices"
++	"testing"
++
++	qc "github.com/damonto/wwan-go/qcom"
++	"github.com/damonto/wwan-go/qcom/tlv"
++	simcard "github.com/damonto/wwan-go/sim/card"
++)
++
++type slotOnlyTransport struct {
++	status []byte
++	calls  int
++}
++
++func (t *slotOnlyTransport) Do(_ context.Context, req qc.Request) (qc.Response, error) {
++	t.calls++
++	if req.MessageID != qc.MessageGetSlotStatus {
++		return qc.Response{}, errors.New("unexpected modem mutation or primary access")
++	}
++	return qc.Response{MessageID: req.MessageID, TLVs: tlv.TLVs{tlv.Bytes(2, []byte{0, 0, 0, 0}), tlv.Bytes(0x10, t.status)}}, nil
++}
++func (*slotOnlyTransport) Close() error               { return nil }
++func (*slotOnlyTransport) QMIService() qc.ServiceType { return qc.ServiceUIM }
++func slotStatusBytes(logical uint8, active bool) []byte {
++	b := []byte{2}
++	for i := uint8(1); i <= 2; i++ {
++		b = binary.LittleEndian.AppendUint32(b, 2)
++		state := uint32(1)
++		if i == 2 && !active {
++			state = 0
++		}
++		b = binary.LittleEndian.AppendUint32(b, state)
++		mapping := i
++		if i == 2 {
++			mapping = logical
++		}
++		b = append(b, mapping, 0)
++	}
++	return b
++}
++func TestSelectedQCOMSlotCannotReadPrimarySubscription(t *testing.T) {
++	for _, logical := range []uint8{1, 2} {
++		t.Run(string(rune('0'+logical)), func(t *testing.T) {
++			tx := &slotOnlyTransport{status: slotStatusBytes(logical, true)}
++			client, err := qc.NewClient(tx, qc.WithSlot(2), qc.WithRequireActiveSlot())
++			if err != nil {
++				t.Fatal(err)
++			}
++			t.Cleanup(func() {
++				if err := client.Close(); err != nil {
++					t.Error(err)
++				}
++			})
++			reader, err := NewQCOM(client)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if _, err = reader.files(simcard.FileRef{Path: []byte{0x2f, 0xe2}}); err == nil {
++				t.Fatal("unresolved secondary slot accepted")
++			}
++			if err = client.ActivateSlot(context.Background()); err != nil {
++				t.Fatal(err)
++			}
++			if tx.calls != 1 {
++				t.Fatalf("slot activation sent %d requests", tx.calls)
++			}
++			cardSession, _ := qcomCardSession(logical)
++			nonProvisioning, _ := qcomNonProvisioningSession(logical)
++			files, err := reader.files(simcard.FileRef{Path: []byte{0x2f, 0xe2}})
++			if err != nil || len(files) != 1 || files[0].Session != cardSession {
++				t.Fatalf("MF access %v %v", files, err)
++			}
++			for _, aid := range [][]byte{qcomUSIMAIDPrefix, qcomISIMAIDPrefix} {
++				files, err = reader.files(simcard.FileRef{AID: aid, Path: []byte{0x6f, 0x07}})
++				if err != nil || len(files) != 1 || files[0].Session != nonProvisioning || !slices.Equal(files[0].AID, aid) {
++					t.Fatalf("ADF access %v %v", files, err)
++				}
++				auth, err := reader.authRequests(simcard.AuthenticateRequest{AID: aid, EAPAKA: true, Rand: make([]byte, 16), AUTN: make([]byte, 16)})
++				if err != nil || len(auth) != 1 || auth[0].Session != nonProvisioning || !slices.Equal(auth[0].AID, aid) {
++					t.Fatalf("AKA access %v %v", auth, err)
++				}
++			}
++			if _, err = reader.authRequests(simcard.AuthenticateRequest{}); err == nil {
++				t.Fatal("ambiguous authentication accepted")
++			}
++		})
++	}
++}
++func TestRequireActiveSlotDoesNotSwitch(t *testing.T) {
++	tx := &slotOnlyTransport{status: slotStatusBytes(2, false)}
++	client, err := qc.NewClient(tx, qc.WithSlot(2), qc.WithRequireActiveSlot())
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() {
++		if err := client.Close(); err != nil {
++			t.Error(err)
++		}
++	})
++	if err = client.ActivateSlot(context.Background()); err == nil {
++		t.Fatal("inactive slot accepted")
++	}
++	if tx.calls != 1 || client.LogicalSlot() != 0 {
++		t.Fatal("inactive slot was remapped")
++	}
++}

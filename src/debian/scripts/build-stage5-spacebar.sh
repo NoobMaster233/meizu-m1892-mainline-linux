@@ -8,10 +8,11 @@ output_dir=${3:-}
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 tree_dir=$(CDPATH= cd -- "$script_dir/.." && pwd)
 patch_file=$tree_dir/patches/spacebar-multi-bearer.patch
+wifi_patch_file=$tree_dir/patches/spacebar-m1892-iwlan-commit.patch
 upstream_sha=e717cef4a6cf408bffddaf28882da644e37289f158cbf003c9e0329da9c74ab7
 upstream_commit=ba754af074303ace6016f6f7732ddf27a474cbec
 
-[ -f "$base" ] && [ -f "$upstream_tar" ] && [ -f "$patch_file" ] &&
+[ -f "$base" ] && [ -f "$upstream_tar" ] && [ -f "$patch_file" ] && [ -f "$wifi_patch_file" ] &&
 	[ -n "$output_dir" ] || {
 	echo "usage: $0 VERIFIED_PHONE_TAR SPACEBAR_UPSTREAM_TAR ABSOLUTE_OUTPUT_DIRECTORY" >&2
 	exit 2
@@ -49,7 +50,7 @@ for command in aarch64-linux-gnu-readelf cmake cmp find file mkdir mktemp \
 	}
 done
 
-work=$(mktemp -d /tmp/m1892-spacebar-build.XXXXXXXX)
+work=$(mktemp -d "${TMPDIR:-/tmp}/m1892-spacebar-build.XXXXXXXX")
 cleanup()
 {
 	find "$work" -depth -delete 2>/dev/null || true
@@ -63,6 +64,7 @@ mkdir -p "$root/dev" "$root/build/source"
 cp --remove-destination /etc/resolv.conf "$root/etc/resolv.conf"
 tar -xf "$upstream_tar" -C "$root/build/source" --strip-components=1
 cp "$patch_file" "$root/build/spacebar-multi-bearer.patch"
+cp "$wifi_patch_file" "$root/build/spacebar-m1892-iwlan-commit.patch"
 
 env -u LD_PRELOAD -u FAKEROOTKEY \
 	unshare --map-root-user --mount --pid --fork --mount-proc=/proc --root="$root" \
@@ -79,6 +81,7 @@ DEBIAN_FRONTEND=noninteractive apt-get -qq -o APT::Sandbox::User=root install -y
   qt6-5compat-dev qt6-base-dev qt6-declarative-dev
 cd /build/source
 patch -p1 < /build/spacebar-multi-bearer.patch
+patch --fuzz=0 -p1 < /build/spacebar-m1892-iwlan-commit.patch
 export SOURCE_DATE_EPOCH=1789056000
 export CXXFLAGS="-O2 -pipe -fno-ident -ffile-prefix-map=/build=/usr/src/m1892"
 export LDFLAGS="-Wl,--build-id=none"
@@ -112,6 +115,7 @@ component=m1892-debian13-spacebar-multi-bearer
 upstream_commit=$upstream_commit
 upstream_sha256=$upstream_sha
 patch_sha256=$(sha256sum "$patch_file" | awk '{print $1}')
+iwlan_commit_patch_sha256=$(sha256sum "$wifi_patch_file" | awk '{print $1}')
 base_rootfs_sha256=$(awk 'NR == 1 { print $1 }' "$base.sha256")
 compiler=$(cat "$root/build/compiler-machine")-gcc-$(cat "$root/build/compiler-version")
 binary_sha256=$sha

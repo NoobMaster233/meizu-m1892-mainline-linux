@@ -1,0 +1,10 @@
+Package: m1892-drkonqi-pickup
+Version: 6.3.4-1m1892.1
+Architecture: arm64
+Maintainer: M1892 Linux Maintainers
+Depends: drkonqi, libqt6core6t64 (>= 6.8.2), libqt6network6 (>= 6.8.2), libsystemd0
+Section: utils
+Priority: optional
+Description: Finish DrKonqi startup pickup at the end of the journal
+ Uses the KDE processor with a narrowly scoped pickup-mode completion fix.
+ Live crash recording and on-demand crash processing stay unchanged.

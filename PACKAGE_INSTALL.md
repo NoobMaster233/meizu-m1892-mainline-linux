@@ -2,8 +2,12 @@
 
 简体中文 | [English](PACKAGE_INSTALL_EN.md)
 
-本手册随同版本完整安装包使用。只下载 Release 附件中的系统 ZIP；GitHub 自动生成的
-“Source code”不是刷机包。没有经过实机验收并公开的 Release 时，请勿把候选用于日用设备。
+本手册用于[完整安装预览](https://github.com/NoobMaster233/meizu-m1892-mainline-linux/releases/tag/debian13-2026.10-preview.1)。在该发布页下载
+`m1892-debian13-plasma-mobile-install.zip` 和同名校验文件。已经装好系统的用户可以
+直接使用[维护更新](MAINTENANCE.md)。
+
+完整 ZIP 已通过离线检查，适合有备份及恢复能力的用户体验。下载时在 Release 的
+Assets 中找上述文件，按 Debian 路线使用同一包中的资产。
 
 ## 1. 确认适用条件
 
@@ -29,8 +33,8 @@
 Get-FileHash -Algorithm SHA256 .\m1892-debian13-plasma-mobile-install.zip
 ```
 
-校验一致后，把 ZIP 完整解压到例如 `C:\M1892`。不要直接在 ZIP 窗口里运行脚本。
-目录中应有 `Install.ps1`、`Transport.psm1`、`install.cmd`、`manifest.json`、
+校验一致后，把 ZIP 完整解压到例如 `C:\M1892`，然后进入解压出来的 `m1892-install`
+子目录。目录中应有 `Install.ps1`、`Transport.psm1`、`install.cmd`、`manifest.json`、
 安装环境、系统镜像、Boot 和 Recovery 模板；文件缺失时重新解压，不能混用其他版本。
 
 从 [Google 官方页面](https://developer.android.com/tools/releases/platform-tools)
@@ -83,7 +87,7 @@ ERASE-M1892-USERDATA
 4. 连接 Wi-Fi，测试触摸、旋转、声音和所需网络功能。
 
 正常系统使用 USB Host，安装时的 USB 调试端口会消失，这是正常现象。
-手机会按各自实际 userdata 容量扩容；128 GB 有实机证据，其他容量的限制见 Release。
+手机会按实际 userdata 容量扩容；128 GB 已有前序镜像的实机测试记录。
 个人应用登录、Wi-Fi、Steam 游戏和模拟器 ROM 均需自行恢复或安装。
 
 ## 6. 出错与恢复
@@ -98,13 +102,25 @@ ERASE-M1892-USERDATA
 - **需要恢复旧系统：**使用自己的配套 boot/recovery 和系统备份，或该机型的官方恢复方式。
   仅恢复 Boot 不能找回已经清除的 userdata。
 
-恢复自己的 Boot 的示例（文件必须来自自己的匹配备份）：
+恢复 Boot 时先确认只连接了一台 Fastboot 手机，核对与备份记录相同的设备序列号。
+下面这段只读取设备和文件信息：
 
 ```powershell
-.\platform-tools\fastboot.exe getvar product
-.\platform-tools\fastboot.exe getvar unlocked
-.\platform-tools\fastboot.exe flash boot .\original-boot.img
-.\platform-tools\fastboot.exe reboot
+$fastboot = '.\platform-tools\fastboot.exe'
+& $fastboot devices
+$serial = Read-Host '输入刚核对的 Fastboot 序列号'
+& $fastboot -s $serial getvar product
+& $fastboot -s $serial getvar unlocked
+(Get-Item -LiteralPath .\original-boot.img).Length
+Get-FileHash -Algorithm SHA256 -LiteralPath .\original-boot.img
+```
+
+产品为 `M1892`、Bootloader 已解锁、文件为 67,108,864 字节且 SHA-256 与这台手机
+的备份记录一致时，才运行写入。写入成功后再重启：
+
+```powershell
+& $fastboot -s $serial flash boot .\original-boot.img
+if ($LASTEXITCODE -eq 0) { & $fastboot -s $serial reboot }
 ```
 
 不要直接把包中的 `m1892-recovery-template.bin` 当作 Recovery 刷入；安装器需要结合本机

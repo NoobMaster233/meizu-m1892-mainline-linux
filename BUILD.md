@@ -2,39 +2,52 @@
 
 简体中文 | [English](BUILD_EN.md)
 
-本分支提供 Debian 适配及共享内核的源代码。**当前可验证源码契约和独立组件，
-尚不能仅靠一次公开 clone 重建完整可刷 Debian 包。** 完整镜像构建仍有旧的本地
-Boot/Recovery 输入及运行依赖需要替换为公开可获取、可重建的输入。
+第一次刷机可以直接使用[预编译完整安装包](PACKAGE_INSTALL.md)。本页面向希望重建
+12 月维护组件或继续适配的人。
 
 ```sh
-git clone --branch codex/debian13-plasma-mobile \
-  https://github.com/NoobMaster233/meizu-m1892-mainline-linux.git
+git clone --branch debian13-2026.12-preview.2 https://github.com/NoobMaster233/meizu-m1892-mainline-linux.git
 cd meizu-m1892-mainline-linux
 python3 tools/verify-source.py .
 sh tools/check-source.sh
 ```
 
-上述检查验证发布内容清单、隐私模式、配置策略、shell 语法、账户状态及容量逻辑，
-不会刷写手机，不代表新镜像已经通过真机测试。
+源码检查使用 Linux/WSL、Git、Python 3、Bash、util-linux 和 systemd-sysusers。
+允许非特权用户命名空间的 Linux 主机可以直接跑账户测试；也可在 GitHub Actions
+查看本分支的 `Debian source contract` 结果。
 
-源码检查需要 Linux/WSL、Git、Python 3、Bash、常用 GNU 工具、util-linux 的 `unshare`
-及 systemd 的 `systemd-sysusers`。账户测试只在隔离的用户命名空间中创建测试账户，
-要求宿主允许非特权 user namespace。若出现 `unprivileged-userns`，属于宿主权限
-限制；可使用本分支的 GitHub Actions 源码检查，无需修改手机或全局关闭主机安全策略。
+## 重建维护组件
 
-源码布局：
+从[维护发布页](https://github.com/NoobMaster233/meizu-m1892-mainline-linux/releases/tag/debian13-2026.12-preview.2)取源码归档和校验值。源码归档中的
+`upstream/` 与本标签的 `src/debian/patches/` 配套。
 
-- `src/debian/`：Debian 构建脚本、systemd/桌面配置、OEM 初始化、安装器和补丁；
-- `src/public-release/`：共用内核、设备树、启动及基础运行组件，保留各自许可证；
-- `SOURCE-MANIFEST.sha256`：本次公开源码的文件内容校验；
-- `.github/workflows/source-contract.yml`：无需私人设备和凭据的自动源码检查。
+- **桌面收集程序**：在 Debian 13 ARM64 上运行
+  [DrKonqi 构建器](src/debian/scripts/build-drkonqi-pickup.sh)，生成独立 `.deb`。
+- **通信**：[ModemManager](src/debian/scripts/rebuild-modemmanager-component.sh)和
+  [Spacebar](src/debian/scripts/build-stage5-spacebar.sh)使用 Debian ARM64 SDK、
+  固定上游归档和同分支补丁。Spacebar 构建器接收已校验的 Debian ARM64 根文件系统
+  tar 作为 SDK 输入。ModemManager 使用本项目的 QMI/QRTR 开发库。
+  [IMS 接入](src/debian/scripts/build-vowifi-receive-component.sh)使用固定 Go 源码，
+  本版以 Go 1.27.4 运行单元测试、竞态测试和 vet 后生成 ARM64 程序。
+- **电源**：[充电阈值](src/debian/maintenance/power/pmi8998-m1892-native-charge-thresholds.patch)
+  与[充电状态修正](src/debian/maintenance/power/pmi8998-m1892-charge-status-readback.patch)
+  按此顺序叠加到 M1892 内核，适用于自行构建内核的用户。
+- **恢复**：[启动文件系统检查组件](src/debian/scripts/build-initramfs-fsck-runtime.sh)与
+  [只调整检查流程的 Boot 派生器](src/debian/scripts/derive-filesystem-check-boot.py)
+  使用版本配套的恢复、启动及模块输入。
 
-内核组件可使用 `src/public-release/scripts/materialize-public-kernel.sh` 和
-`build-public-kernel.sh`，遵循其输入校验；现有基线要求 AArch64 GCC 11.4。
-Debian 根文件系统使用固定快照、mmdebstrap 与 ARM64 原生执行或 QEMU。
-Gamescope/MangoApp 的原生 ARM64 构建入口在 `src/debian/scripts/`。
+例如在源码根目录运行（`INPUTS` 指向解压后的 `upstream/`，`OUT` 是原生 Linux
+文件系统上已经创建的输出父目录，两个值都使用绝对路径）：
 
-完整系统还需要传感器/媒体依赖、Plasma Settings、IMS/音频运行库、对应内核模块、
-启动器及用户本地厂商固件。部分旧组装器仍会要求内部历史产物哈希，因此目前不提供
-声称可以从头执行完成的镜像命令串。请勿删除这些检查、伪造元数据或上传私人输入
-来使构建表面通过。请等待匹配的完整构建入口及安装资产发布。
+```sh
+sh src/debian/scripts/rebuild-modemmanager-component.sh "$INPUTS/modemmanager-d776ea3.tar.gz" "$OUT/modemmanager"
+sh src/debian/scripts/build-stage5-spacebar.sh /path/to/debian-arm64-base.tar "$INPUTS/spacebar-ba754af.tar.gz" "$OUT/spacebar"
+sh src/debian/scripts/build-vowifi-receive-component.sh "$INPUTS/ims-go-aa8ca85-sms-source.tar.gz" "$OUT/ims"
+sh src/debian/scripts/build-drkonqi-pickup.sh "$OUT/drkonqi"
+```
+
+每个组件使用新的输出子目录。Spacebar 的 Debian base tar 旁放置同名 `.sha256`
+校验文件。ModemManager 和 DrKonqi 在 ARM64 Debian 上构建。
+
+共享内核、设备树和构建器在 `src/public-release/`。Debian 首次安装仍使用版本配套的
+完整 ZIP，厂商固件由安装器从目标手机的原厂分区本地读取。

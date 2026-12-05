@@ -9,6 +9,7 @@ import tempfile
 checker = pathlib.Path(__file__).with_name('verify-source.py')
 cases = {
     'plain-source': (b'# harmless source\n', True),
+    'benchmark-fixture': (b'fake DNS benchmark fixture 198.18.0.2\n', True),
     'private-key': (b'-----BEGIN ' + b'OPENSSH PRIVATE KEY-----\n', False),
     'encrypted-key': (b'-----BEGIN ' + b'ENCRYPTED PRIVATE KEY-----\n', False),
     'public-key': (b'ssh-' + b'ed25519 ' + b'A' * 80, False),

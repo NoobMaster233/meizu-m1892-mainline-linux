@@ -2,12 +2,10 @@
 
 简体中文 | [English](INSTALL_EN.md)
 
-当前提供[完整安装预发布包](https://github.com/NoobMaster233/meizu-m1892-mainline-linux/releases/tag/debian13-2026.10-preview.1)，
-不是稳定版。离线检查已通过，完整包的真机全新安装验收尚未完成。
-没有备份和恢复能力时，请保留当前系统。不要把源码 ZIP 当作刷机 ZIP，也不要刷入旧
-postmarketOS Release 的 Boot 来启动 Debian。
-
-测试本预发布包时，请直接按[中文安装手册](PACKAGE_INSTALL.md)操作：
+已经装好 Debian？请按[维护更新指南](MAINTENANCE.md)更新组件，保留现有系统和数据。
+第一次安装请下载[完整安装预发布包](https://github.com/NoobMaster233/meizu-m1892-mainline-linux/releases/tag/debian13-2026.10-preview.1)，使用该发布页的系统 ZIP
+和校验文件。完整 ZIP 已通过离线检查；准备好原厂回退文件后，按
+[中文安装手册](PACKAGE_INSTALL.md)体验预览：
 备份 → 下载及校验 → Fastboot → 运行安装器 → 首次账户设置。
 不需要进入源码目录或自行编译；[备份与回退准备](BACKUP.md)说明安装前要保留哪些文件。
 

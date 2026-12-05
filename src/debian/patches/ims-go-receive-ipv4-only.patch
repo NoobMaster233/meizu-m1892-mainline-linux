@@ -1,0 +1,168 @@
+--- a/access.go
++++ b/access.go
+@@ -22,6 +22,9 @@
+ 	EPDG     string
+ 	Tunnel   swutunnel.Config
+ 	Underlay Underlay
++
++	// RequireIPv4IMS refuses an IPv6 or mixed IMS path before SIP starts.
++	RequireIPv4IMS bool
+ }
+ 
+ func VoWiFi(c VoWiFiConfig) AccessConfig {
+--- a/swu.go
++++ b/swu.go
+@@ -16,8 +16,13 @@
+ 	c.logger.Info("connecting SWu tunnel", "tunnel_remote_addr", setup.tunnelCfg.RemoteAddr)
+ 
+ 	underlay := Underlay(nil)
++	requireIPv4 := false
+ 	if c.cfg.Access.VoWiFi != nil {
+ 		underlay = c.cfg.Access.VoWiFi.Underlay
++		requireIPv4 = c.cfg.Access.VoWiFi.RequireIPv4IMS
++	}
++	if requireIPv4 && setup.tunnelCfg.PDNType != swutunnel.PDNTypeIPv4 {
++		return swutunnel.Info{}, errors.New("IPv4-only IMS requires an IPv4 SWu PDN request")
+ 	}
+ 	remotes, err := epdgRemoteCandidates(ctx, underlay, setup.tunnelCfg.RemoteAddr, setup.tunnelCfg.InitialPort)
+ 	if err != nil {
+@@ -37,6 +42,9 @@
+ 				AuthenticateAKA: setup.imsCfg.coordinatedAKA(c.card.EAPAKA),
+ 			})
+ 		}
++		if err == nil && requireIPv4 {
++			err = requireIPv4IMSTunnel(session.Info())
++		}
+ 		if err == nil {
+ 			setup.tunnelCfg = tunnelCfg
+ 			tunnelInfo := session.Info()
+@@ -58,6 +66,22 @@
+ 	return swutunnel.Info{}, errs
+ }
+ 
++func requireIPv4IMSTunnel(info swutunnel.Info) error {
++	if info.InnerIPv4.To4() == nil || !info.InnerIPv6.IsZero() ||
++		!info.InnerIPv6Prefix.IsZero() || info.PDNTypeRestriction == swutunnel.PDNTypeIPv6 {
++		return errors.New("ePDG did not grant an IPv4-only IMS tunnel")
++	}
++	if len(info.PCSCFIPs) == 0 {
++		return errors.New("IPv4-only IMS tunnel has no P-CSCF")
++	}
++	for _, proxy := range info.PCSCFIPs {
++		if proxy.To4() == nil {
++			return errors.New("IPv4-only IMS tunnel received a non-IPv4 P-CSCF")
++		}
++	}
++	return nil
++}
++
+ var errSWUBackoffDeactivated = errors.New("swu backoff deactivated")
+ 
+ type swuBackoffGate struct {
+--- a/examples/main.go
++++ b/examples/main.go
+@@ -56,6 +56,7 @@
+ 	requireActiveSlot bool
+ 	inspectSIM        bool
+ 	receiveOnly       bool
++	ipv4PDN           bool
+ 	inspectDeviceIDs  string
+ 	imei              string
+ 	epdgAddr          string
+@@ -118,6 +119,7 @@
+ 	flag.BoolVar(&opt.requireActiveSlot, "require-active-slot", false, "refuse to switch or guess physical SIM slot mappings")
+ 	flag.BoolVar(&opt.inspectSIM, "inspect-sim", false, "read selected SIM metadata without network registration or authentication")
+ 	flag.BoolVar(&opt.receiveOnly, "receive-only", false, "forbid outgoing SMS, USSD and SIM bridge operations before opening a device")
++	flag.BoolVar(&opt.ipv4PDN, "iwlan-ipv4-only", false, "require IPv4 IMS over SWu; only for a receive-only, active-slot experiment")
+ 	flag.StringVar(&opt.inspectDeviceIDs, "inspect-device-identities", "", "query primary/secondary DMS identities and save only secondary IMEI to a new private file; no network registration")
+ 	flag.StringVar(&opt.imei, "imei", "", "UE IMEI used for SWu authentication")
+ 	flag.StringVar(&opt.epdgAddr, "epdg", "", "optional ePDG host:port or host; default uses MCC/MNC from the card")
+@@ -187,6 +189,9 @@
+ }
+ 
+ func run(opt options) error {
++	if opt.ipv4PDN && (!opt.receiveOnly || !opt.requireActiveSlot) {
++		return errors.New("IPv4-only SWu requires -receive-only and -require-active-slot")
++	}
+ 	if opt.receiveOnly && (opt.sendTo != "" || opt.sendText != "" || opt.ussdCode != "" || opt.ccidTCPListen != "") {
+ 		return errors.New("receive-only mode forbids outgoing SMS, USSD and SIM bridge operations")
+ 	}
+@@ -254,6 +259,10 @@
+ 		return err
+ 	}
+ 
++	pdnType := tunnel.PDNTypeUnspecified
++	if opt.ipv4PDN {
++		pdnType = tunnel.PDNTypeIPv4
++	}
+ 	cfg := &ims.Config{
+ 		Carriers: profiles, WFC: wfc,
+ 		Logger: slog.Default(),
+@@ -265,8 +274,10 @@
+ 			Build:           opt.terminalBuild,
+ 		},
+ 		Access: ims.VoWiFi(ims.VoWiFiConfig{
+-			EPDG: opt.epdgAddr,
++			EPDG:           opt.epdgAddr,
++			RequireIPv4IMS: opt.ipv4PDN,
+ 			Tunnel: tunnel.Config{
++				PDNType:              pdnType,
+ 				SIPPort:              opt.sipPort,
+ 				NATKeepaliveInterval: opt.nattKeepalive,
+ 				IKERetransmitDelays:  ikeRetransmit,
+--- /dev/null
++++ b/swu_ipv4_guard_test.go
+@@ -0,0 +1,31 @@
++package ims
++
++import (
++	"net"
++	"testing"
++
++	"github.com/damonto/ims-go/swu/tunnel"
++)
++
++func TestRequireIPv4IMSTunnel(t *testing.T) {
++	ip := net.ParseIP("192.0.2.20")
++	proxy := net.ParseIP("192.0.2.21")
++	ipv6 := net.ParseIP("2001:db8::20")
++	for _, tt := range []struct {
++		name string
++		info tunnel.Info
++		ok   bool
++	}{
++		{"IPv4", tunnel.Info{InnerIPv4: ip, PCSCFIPs: []net.IP{proxy}}, true},
++		{"no IPv4 address", tunnel.Info{PCSCFIPs: []net.IP{proxy}}, false},
++		{"no proxy", tunnel.Info{InnerIPv4: ip}, false},
++		{"mixed proxies", tunnel.Info{InnerIPv4: ip, PCSCFIPs: []net.IP{proxy, ipv6}}, false},
++		{"IPv6 restriction", tunnel.Info{InnerIPv4: ip, PCSCFIPs: []net.IP{proxy}, PDNTypeRestriction: tunnel.PDNTypeIPv6}, false},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			if err := requireIPv4IMSTunnel(tt.info); (err == nil) != tt.ok {
++				t.Fatalf("requireIPv4IMSTunnel: got %v, want success=%v", err, tt.ok)
++			}
++		})
++	}
++}
+--- /dev/null
++++ b/examples/ipv4_pdn_test.go
+@@ -0,0 +1,19 @@
++//go:build linux
++
++package main
++
++import (
++	"strings"
++	"testing"
++)
++
++func TestIPv4PDNRequiresReceiveOnlyAndActiveSlot(t *testing.T) {
++	for _, opt := range []options{
++		{ipv4PDN: true, receiveOnly: true},
++		{ipv4PDN: true, requireActiveSlot: true},
++	} {
++		if err := run(opt); err == nil || !strings.Contains(err.Error(), "requires -receive-only and -require-active-slot") {
++			t.Fatalf("expected preflight rejection before device access, got %v", err)
++		}
++	}
++}

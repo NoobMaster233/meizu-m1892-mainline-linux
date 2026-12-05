@@ -2,13 +2,12 @@
 
 [简体中文](INSTALL.md) | English
 
-The [complete installation prerelease](https://github.com/NoobMaster233/meizu-m1892-mainline-linux/releases/tag/debian13-2026.10-preview.1)
-is available, but it is not a stable release. Offline checks passed; a complete fresh
-installation on hardware is still unverified. Keep your current system if you lack backups
-and a recovery path. Source ZIPs are not flashing ZIPs, and a postmarketOS Release Boot
-image is not a Debian installation input.
-
-To test this prerelease, follow the [installation guide](PACKAGE_INSTALL_EN.md):
+Already running Debian? Follow the [maintenance guide](MAINTENANCE_EN.md) to
+update your components in place. For a first installation, get the
+[complete installation prerelease](https://github.com/NoobMaster233/meizu-m1892-mainline-linux/releases/tag/debian13-2026.10-preview.1)
+and the matching checksum. The ZIP has passed offline checks. Prepare the
+stock rollback files; then follow the
+[installation guide](PACKAGE_INSTALL_EN.md):
 back up → download and verify → enter Fastboot → run the installer → create your account.
 You do not need to enter the source directories or compile anything. Read the
 [backup and rollback preparation](BACKUP_EN.md) before starting.

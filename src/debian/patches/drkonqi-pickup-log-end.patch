@@ -1,0 +1,15 @@
+diff --git a/src/coredump/processor/main.cpp b/src/coredump/processor/main.cpp
+--- a/src/coredump/processor/main.cpp
++++ b/src/coredump/processor/main.cpp
+@@ -147,6 +147,11 @@ int main(int argc, char **argv)
+     });
+ 
+     QObject::connect(&watcher, &CoredumpWatcher::finished, &app, &QCoreApplication::quit, Qt::QueuedConnection);
++    if (pickup) {
++        // Startup pickup is a finite journal scan, not a live crash watcher.
++        // Empty journals and expired core files also need a successful exit.
++        QObject::connect(&watcher, &CoredumpWatcher::atLogEnd, &app, &QCoreApplication::quit, Qt::QueuedConnection);
++    }
+     QObject::connect(
+         &watcher,
+         &CoredumpWatcher::error,

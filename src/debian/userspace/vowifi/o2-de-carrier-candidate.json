@@ -1,0 +1,13 @@
+[
+  {
+    "mcc": "262",
+    "mnc": "03",
+    "epdg": "epdg.epc.mnc003.mcc262.pub.3gppnetwork.org",
+    "imsTransport": "tcp",
+    "imsRegisterExpires": "600000s",
+    "imsIPSecIntegrityAlgorithms": ["hmac-sha-1-96"],
+    "imsIPSecEncryptionAlgorithms": ["null"],
+    "imsIPSecModes": ["trans"],
+    "enableSMSDeliveryReports": false
+  }
+]

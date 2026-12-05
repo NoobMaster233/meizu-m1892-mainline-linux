@@ -1,0 +1,455 @@
+M1892: implement native PMI8998 battery charge thresholds
+
+Apply after the accepted SMB2 conservative-current patch. Use the existing
+battery-to-charger phandle and SoC interrupt. Restrict this integration to
+M1892/SMB2; inhibit battery charging without suspending USB input or changing
+any voltage/current/protection limit. The kernel default leaves the feature off.
+
+--- a/drivers/power/supply/pmi8998_fg.c
++++ b/drivers/power/supply/pmi8998_fg.c
+@@ -2,14 +2,18 @@
+ /* Copyright (c) 2020, The Linux Foundation. All rights reserved. */
+ 
+ #include <linux/device.h>
++#include <linux/devm-helpers.h>
+ #include <linux/interrupt.h>
+ #include <linux/kernel.h>
+ #include <linux/math64.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/of_address.h>
+ #include <linux/of_device.h>
+ #include <linux/of_irq.h>
+ #include <linux/platform_device.h>
++#include <linux/pm.h>
++#include <linux/pm_wakeirq.h>
+ #include <linux/power_supply.h>
+ #include <linux/regmap.h>
+ #include <linux/types.h>
+@@ -51,6 +55,11 @@
+ 	struct power_supply *chg_psy;
+ 	int status;
+ 	struct delayed_work status_changed_work;
++	struct mutex charge_lock;
++	int start_threshold;
++	int end_threshold;
++	bool charge_control;
++	bool charge_inhibited;
+ };
+ 
+ /*
+@@ -393,6 +402,139 @@
+ 	.get_property = pmi8998_fg_get_property,
+ };
+ 
++static bool pmi8998_fg_should_inhibit(int soc, int start, int end, bool inhibited)
++{
++	/* Zero disables the separate restart threshold. */
++	return soc >= end || (inhibited && start && soc > start);
++}
++
++/* The caller holds charge_lock. Capacity reads are direct, not recursive
++ * power_supply calls under the battery extension's sysfs lock.
++ */
++static int pmi8998_fg_apply_thresholds(struct pmi8998_fg_chip *chip,
++				      int start, int end, bool setting)
++{
++	union power_supply_propval online, mode;
++	bool active = start || end < 100;
++	bool inhibit = false, wake;
++	int soc, ret;
++
++	ret = power_supply_get_property(chip->chg_psy, POWER_SUPPLY_PROP_ONLINE, &online);
++	wake = active && (ret || online.intval);
++	if (device_may_wakeup(chip->dev) != wake) {
++		ret = device_set_wakeup_enable(chip->dev, wake);
++		if (ret && setting)
++			return ret;
++	}
++
++	if (active) {
++		ret = pmi8998_fg_get_capacity(chip, &soc);
++		if (!ret && (soc < 0 || soc > 100))
++			ret = -ERANGE;
++		if (ret && setting)
++			return ret;
++		/* An active limit never enables charging on an invalid SoC sample. */
++		inhibit = ret || pmi8998_fg_should_inhibit(soc, start, end,
++							 chip->charge_inhibited);
++	}
++
++	/* Restore only a hold applied by this policy. */
++	if (!inhibit && !chip->charge_inhibited)
++		return 0;
++	mode.intval = inhibit ? POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE :
++		POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
++	ret = power_supply_set_property(chip->chg_psy, POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
++					&mode);
++	if (!ret)
++		chip->charge_inhibited = inhibit;
++	return ret;
++}
++
++static void pmi8998_fg_refresh_thresholds(struct pmi8998_fg_chip *chip)
++{
++	int ret;
++
++	if (!chip->charge_control)
++		return;
++	guard(mutex)(&chip->charge_lock);
++	if (!chip->start_threshold && chip->end_threshold == 100 &&
++	    !chip->charge_inhibited)
++		return;
++
++	ret = pmi8998_fg_apply_thresholds(chip, chip->start_threshold,
++					chip->end_threshold, false);
++	if (ret)
++		dev_err_ratelimited(chip->dev, "cannot apply charge thresholds: %d\n", ret);
++}
++
++static int pmi8998_fg_threshold_get(struct power_supply *psy,
++				   const struct power_supply_ext *ext, void *data,
++				   enum power_supply_property prop,
++				   union power_supply_propval *val)
++{
++	struct pmi8998_fg_chip *chip = data;
++
++	guard(mutex)(&chip->charge_lock);
++	val->intval = prop == POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD ?
++		chip->start_threshold : chip->end_threshold;
++	return 0;
++}
++
++static int pmi8998_fg_threshold_set(struct power_supply *psy,
++				   const struct power_supply_ext *ext, void *data,
++				   enum power_supply_property prop,
++				   const union power_supply_propval *val)
++{
++	struct pmi8998_fg_chip *chip = data;
++	int start, end, ret;
++
++	guard(mutex)(&chip->charge_lock);
++	start = chip->start_threshold;
++	end = chip->end_threshold;
++	if (prop == POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD)
++		start = val->intval;
++	else
++		end = val->intval;
++	if (start < 0 || end > 100 || start >= end)
++		return -EINVAL;
++
++	ret = pmi8998_fg_apply_thresholds(chip, start, end, true);
++	if (ret)
++		return ret;
++	chip->start_threshold = start;
++	chip->end_threshold = end;
++	power_supply_changed(psy);
++	return 0;
++}
++
++static int pmi8998_fg_threshold_writable(struct power_supply *psy,
++					const struct power_supply_ext *ext,
++					void *data, enum power_supply_property prop)
++{
++	return 1;
++}
++
++static const enum power_supply_property pmi8998_fg_threshold_props[] = {
++	POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD,
++	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
++};
++
++static const struct power_supply_ext pmi8998_fg_threshold_ext = {
++	.name = "pmi8998-charge-thresholds",
++	.properties = pmi8998_fg_threshold_props,
++	.num_properties = ARRAY_SIZE(pmi8998_fg_threshold_props),
++	.get_property = pmi8998_fg_threshold_get,
++	.set_property = pmi8998_fg_threshold_set,
++	.property_is_writeable = pmi8998_fg_threshold_writable,
++};
++
++static void pmi8998_fg_unregister_thresholds(void *data)
++{
++	struct pmi8998_fg_chip *chip = data;
++
++	power_supply_unregister_extension(chip->batt_psy, &pmi8998_fg_threshold_ext);
++}
++
+ /*
+  * Init functions
+  */
+@@ -495,6 +637,7 @@
+ {
+ 	struct pmi8998_fg_chip *chip = data;
+ 
++	pmi8998_fg_refresh_thresholds(chip);
+ 	/* Signal change in state of charge */
+ 	power_supply_changed(chip->batt_psy);
+ 	dev_dbg(chip->dev, "SOC changed");
+@@ -520,10 +663,8 @@
+ 	if (psy == chip->chg_psy) {
+ 		ret = power_supply_get_property(psy,
+ 						POWER_SUPPLY_PROP_STATUS, &propval);
+-		if (ret)
+-			chip->status = POWER_SUPPLY_STATUS_UNKNOWN;
+-
+-		chip->status = propval.intval;
++		chip->status = ret ? POWER_SUPPLY_STATUS_UNKNOWN : propval.intval;
++		pmi8998_fg_refresh_thresholds(chip);
+ 
+ 		power_supply_changed(chip->batt_psy);
+ 
+@@ -546,6 +687,27 @@
+ 	return NOTIFY_OK;
+ }
+ 
++static void pmi8998_fg_unregister_notifier(void *data)
++{
++	struct pmi8998_fg_chip *chip = data;
++
++	power_supply_unreg_notifier(&chip->nb);
++}
++
++static bool pmi8998_fg_needs_smb2(struct device *dev)
++{
++	struct device_node *charger;
++	bool needs;
++
++	if (!of_machine_is_compatible("meizu,m1892"))
++		return false;
++	charger = of_parse_phandle(dev->of_node, "power-supplies", 0);
++	needs = of_device_is_available(charger) &&
++		of_device_is_compatible(charger, "qcom,pmi8998-charger");
++	of_node_put(charger);
++	return needs;
++}
++
+ static int pmi8998_fg_probe(struct platform_device *pdev)
+ {
+ 	struct power_supply_config supply_config = {};
+@@ -553,7 +715,8 @@
+ 	const __be32 *prop_addr;
+ 	int irq;
+ 	u8 dma_status;
+-	bool error_present;
++	bool error_present, needs_smb2;
++	union power_supply_propval behaviour;
+ 	int ret;
+ 
+ 	chip = devm_kzalloc(&pdev->dev, sizeof(*chip), GFP_KERNEL);
+@@ -561,6 +724,21 @@
+ 		return -ENOMEM;
+ 
+ 	chip->dev = &pdev->dev;
++	chip->end_threshold = 100;
++	needs_smb2 = pmi8998_fg_needs_smb2(chip->dev);
++	chip->chg_psy = devm_power_supply_get_by_reference(chip->dev, "power-supplies");
++	if (IS_ERR(chip->chg_psy)) {
++		if (needs_smb2)
++			return PTR_ERR(chip->chg_psy);
++		chip->chg_psy = NULL;
++	}
++	if (needs_smb2 && !chip->chg_psy)
++		return dev_err_probe(chip->dev, -EPROBE_DEFER, "waiting for SMB2 charger\n");
++	if (needs_smb2)
++		chip->charge_control = !power_supply_get_property(chip->chg_psy,
++						 POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
++						 &behaviour);
++	mutex_init(&chip->charge_lock);
+ 
+ 	chip->regmap = dev_get_regmap(pdev->dev.parent, NULL);
+ 	if (!chip->regmap) {
+@@ -631,6 +809,24 @@
+ 		return irq;
+ 	}
+ 
++	if (chip->charge_control) {
++		ret = devm_device_init_wakeup(chip->dev);
++		if (ret)
++			return ret;
++		device_set_wakeup_enable(chip->dev, false);
++		ret = devm_pm_set_wake_irq(chip->dev, irq);
++		if (ret)
++			return ret;
++		ret = power_supply_register_extension(chip->batt_psy,
++						      &pmi8998_fg_threshold_ext,
++						      chip->dev, chip);
++		if (ret)
++			return ret;
++		ret = devm_add_action_or_reset(chip->dev, pmi8998_fg_unregister_thresholds, chip);
++		if (ret)
++			return ret;
++	}
++
+ 	ret = devm_request_threaded_irq(chip->dev, irq, NULL,
+ 					pmi8998_fg_handle_soc_delta,
+ 					IRQF_ONESHOT, "soc-delta", chip);
+@@ -639,18 +835,11 @@
+ 		return ret;
+ 	}
+ 
+-	/* Optional: Get charger power supply for status checking */
+-	chip->chg_psy = power_supply_get_by_reference(of_fwnode_handle(chip->dev->of_node),
+-						      "power-supplies");
+-	if (IS_ERR(chip->chg_psy)) {
+-		ret = PTR_ERR(chip->chg_psy);
+-		dev_warn(chip->dev, "Failed to get charger supply: %d\n", ret);
+-		chip->chg_psy = NULL;
+-	}
+-
+ 	if (chip->chg_psy) {
+-		INIT_DELAYED_WORK(&chip->status_changed_work,
+-				  pmi8998_fg_status_changed_worker);
++		ret = devm_delayed_work_autocancel(chip->dev, &chip->status_changed_work,
++						  pmi8998_fg_status_changed_worker);
++		if (ret)
++			return ret;
+ 
+ 		chip->nb.notifier_call = pmi8998_fg_notifier_call;
+ 		ret = power_supply_reg_notifier(&chip->nb);
+@@ -659,11 +848,25 @@
+ 				"Failed to register notifier: %d\n", ret);
+ 			return ret;
+ 		}
++		ret = devm_add_action_or_reset(chip->dev, pmi8998_fg_unregister_notifier, chip);
++		if (ret)
++			return ret;
++		pmi8998_fg_notifier_call(&chip->nb, PSY_EVENT_PROP_CHANGED, chip->chg_psy);
+ 	}
+ 
+ 	return 0;
+ }
+ 
++static int pmi8998_fg_resume(struct device *dev)
++{
++	struct pmi8998_fg_chip *chip = dev_get_drvdata(dev);
++
++	pmi8998_fg_refresh_thresholds(chip);
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(pmi8998_fg_pm_ops, NULL, pmi8998_fg_resume);
++
+ static const struct of_device_id fg_match_id_table[] = {
+ 	{ .compatible = "qcom,pmi8998-fg" },
+ 	{ /* sentinel */ }
+@@ -675,6 +878,7 @@
+ 	.driver = {
+ 		.name = "pmi8998-fg",
+ 		.of_match_table = fg_match_id_table,
++		.pm = pm_sleep_ptr(&pmi8998_fg_pm_ops),
+ 	},
+ };
+ 
+--- a/drivers/power/supply/qcom_smbx.c
++++ b/drivers/power/supply/qcom_smbx.c
+@@ -239,6 +239,7 @@
+ 	struct regmap *regmap;
+ 	struct power_supply_battery_info *batt_info;
+ 	enum smb_generation gen;
++	bool charge_control;
+ 
+ 	struct delayed_work status_change_work;
+ 	int cable_irq;
+@@ -267,6 +268,7 @@
+ 	POWER_SUPPLY_PROP_HEALTH,
+ 	POWER_SUPPLY_PROP_ONLINE,
+ 	POWER_SUPPLY_PROP_USB_TYPE,
++	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+ };
+ 
+ static int smb_get_prop_usb_online(struct smb_chip *chip, int *val)
+@@ -589,6 +591,44 @@
+ 	return 0;
+ }
+ 
++static int smb_get_charge_behaviour(struct smb_chip *chip, int *val)
++{
++	unsigned int cmd;
++	int ret;
++
++	ret = regmap_read(chip->regmap, chip->base + CHARGING_ENABLE_CMD, &cmd);
++	if (ret)
++		return ret;
++	*val = cmd & CHARGING_ENABLE_CMD_BIT ? POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO :
++		POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE;
++	return 0;
++}
++
++static int smb_set_charge_behaviour(struct smb_chip *chip, int behaviour)
++{
++	bool enabled = behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
++	bool changed;
++	int actual, ret;
++
++	if (!enabled && behaviour != POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE)
++		return -EINVAL;
++
++	/* Do not suspend USB input or alter any current, voltage or VBUS limits. */
++	ret = regmap_update_bits_check(chip->regmap, chip->base + CHARGING_ENABLE_CMD,
++				       CHARGING_ENABLE_CMD_BIT,
++				       enabled ? CHARGING_ENABLE_CMD_BIT : 0, &changed);
++	if (ret)
++		return ret;
++	ret = smb_get_charge_behaviour(chip, &actual);
++	if (ret)
++		return ret;
++	if (actual != behaviour)
++		return -EIO;
++	if (changed)
++		power_supply_changed(chip->chg_psy);
++	return 0;
++}
++
+ static int smb_get_property(struct power_supply *psy,
+ 			     enum power_supply_property psp,
+ 			     union power_supply_propval *val)
+@@ -624,6 +664,9 @@
+ 		return smb_get_prop_health(chip, &val->intval);
+ 	case POWER_SUPPLY_PROP_USB_TYPE:
+ 		return smb_apsd_get_charger_type(chip, &val->intval);
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
++		return chip->charge_control ? smb_get_charge_behaviour(chip, &val->intval) :
++			-EINVAL;
+ 	default:
+ 		dev_err(chip->dev, "invalid property: %d\n", psp);
+ 		return -EINVAL;
+@@ -642,6 +685,9 @@
+ 					  USBIN_SUSPEND_BIT, !val->intval);
+ 	case POWER_SUPPLY_PROP_CURRENT_MAX:
+ 		return smb_set_current_limit(chip, val->intval);
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
++		return chip->charge_control ? smb_set_charge_behaviour(chip, val->intval) :
++			-EINVAL;
+ 	default:
+ 		dev_err(chip->dev, "No setter for property: %d\n", psp);
+ 		return -EINVAL;
+@@ -651,10 +697,14 @@
+ static int smb_property_is_writable(struct power_supply *psy,
+ 				     enum power_supply_property psp)
+ {
++	struct smb_chip *chip = power_supply_get_drvdata(psy);
++
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_STATUS:
+ 	case POWER_SUPPLY_PROP_CURRENT_MAX:
+ 		return 1;
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
++		return chip->charge_control;
+ 	default:
+ 		return 0;
+ 	}
+@@ -1024,6 +1074,13 @@
+ 	if (!desc)
+ 		return -ENOMEM;
+ 	memcpy(desc, &smb_psy_desc, sizeof(smb_psy_desc));
++	chip->charge_control = chip->gen == SMB2 &&
++		of_machine_is_compatible("meizu,m1892");
++	if (chip->charge_control)
++		desc->charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
++			BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE);
++	else
++		desc->num_properties--; /* The behaviour property is last. */
+ 	desc->name =
+ 		devm_kasprintf(chip->dev, GFP_KERNEL, "%s-charger",
+ 			       match_data->name);

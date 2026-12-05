@@ -1,0 +1,8 @@
+#!/bin/sh
+set -e
+if [ "$1" = remove ]; then
+    if [ -d /run/systemd/system ]; then
+        systemctl stop m1892-secondary-receive-only.service || true
+    fi
+    deb-systemd-helper disable m1892-secondary-receive-only.service >/dev/null || true
+fi

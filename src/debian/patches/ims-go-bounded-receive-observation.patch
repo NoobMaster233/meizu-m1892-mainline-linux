@@ -1,0 +1,322 @@
+--- a/config.go
++++ b/config.go
+@@ -70,6 +70,9 @@
+ 	AuthAlgorithm         string
+ 	RegistrationRetryBase time.Duration
+ 	RegistrationRetryMax  time.Duration
++	// DeregisterOwnContactOnClose gives a bounded standalone session explicit
++	// cleanup without removing any other contact for this identity.
++	DeregisterOwnContactOnClose bool
+ 	// RegistrationGroup enables RFC 5626 multiple registration. Share the
+ 	// same group between Clients that use the same USIM and IMS identity.
+ 	RegistrationGroup *registration.Group
+@@ -92,6 +95,10 @@
+ 	Voice                     imsvoice.Config
+ }
+ 
++func (c ServiceConfig) deregistersOnClose() bool {
++	return c.DeregisterOwnContactOnClose || c.RegistrationGroup != nil
++}
++
+ func cloneConfig(c *Config) Config {
+ 	if c == nil {
+ 		return Config{}
+--- a/connection.go
++++ b/connection.go
+@@ -459,7 +459,7 @@
+ 			active.scope.stop()
+ 		}
+ 		if c.waitCloseTasks(waitTimeout) {
+-			if c.cfg.IMS.RegistrationGroup != nil {
++			if c.cfg.IMS.deregistersOnClose() {
+ 				err = errors.Join(err, c.deregisterActive(active))
+ 			}
+ 		} else {
+@@ -596,7 +596,7 @@
+ 
+ func (s *connectSetup) closeIMS() error {
+ 	var err error
+-	if s.imsCfg.RegistrationGroup != nil {
++	if s.imsCfg.deregistersOnClose() {
+ 		err = deregisterRegistrar(s.ims.reg)
+ 	}
+ 	return errors.Join(err, s.ims.close())
+--- a/ims.go
++++ b/ims.go
+@@ -156,6 +156,7 @@
+ 		RegisterExpires:           cfg.RegisterExpires,
+ 		IMEI:                      cfg.IMEI,
+ 		AuthAlgorithm:             cfg.AuthAlgorithm,
++		DeregisterOwnContact:      cfg.DeregisterOwnContactOnClose,
+ 		RegistrationGroup:         cfg.RegistrationGroup,
+ 		RegistrationID:            cfg.RegistrationID,
+ 		RegistrationPreference:    cfg.RegistrationPreference,
+--- a/ims/registration/registrar.go
++++ b/ims/registration/registrar.go
+@@ -47,6 +47,8 @@
+ 	RegisterExpires           time.Duration
+ 	IMEI                      string
+ 	AuthAlgorithm             string
++	// DeregisterOwnContact restricts de-registration to this flow's Contact.
++	DeregisterOwnContact      bool
+ 	RegistrationGroup         *Group
+ 	RegistrationID            uint32
+ 	RegistrationPreference    int
+--- a/ims/registration/request.go
++++ b/ims/registration/request.go
+@@ -49,7 +49,7 @@
+ 		}
+ 	}
+ 	contact := "*"
+-	if s.cfg.RegistrationGroup != nil {
++	if s.cfg.DeregisterOwnContact || s.cfg.RegistrationGroup != nil {
+ 		contact = s.registerContactValueForFlow(flow, contactPort) + ";expires=0"
+ 	}
+ 	return s.buildRegisterRequestForFlow(auth, "", verify, flow, contact, 0, viaPort, s.currentAuthorizationHeaderName())
+--- a/examples/main.go
++++ b/examples/main.go
+@@ -57,6 +57,7 @@
+ 	inspectSIM        bool
+ 	receiveOnly       bool
+ 	ipv4PDN           bool
++	receiveWindow     time.Duration
+ 	inspectDeviceIDs  string
+ 	imei              string
+ 	epdgAddr          string
+@@ -120,6 +121,7 @@
+ 	flag.BoolVar(&opt.inspectSIM, "inspect-sim", false, "read selected SIM metadata without network registration or authentication")
+ 	flag.BoolVar(&opt.receiveOnly, "receive-only", false, "forbid outgoing SMS, USSD and SIM bridge operations before opening a device")
+ 	flag.BoolVar(&opt.ipv4PDN, "iwlan-ipv4-only", false, "require IPv4 IMS over SWu; only for a receive-only, active-slot experiment")
++	flag.DurationVar(&opt.receiveWindow, "receive-window", 0, "bounded receive observation after registration, with local-contact deregistration on exit")
+ 	flag.StringVar(&opt.inspectDeviceIDs, "inspect-device-identities", "", "query primary/secondary DMS identities and save only secondary IMEI to a new private file; no network registration")
+ 	flag.StringVar(&opt.imei, "imei", "", "UE IMEI used for SWu authentication")
+ 	flag.StringVar(&opt.epdgAddr, "epdg", "", "optional ePDG host:port or host; default uses MCC/MNC from the card")
+@@ -188,7 +190,13 @@
+ 	return delays, nil
+ }
+ 
+-func run(opt options) error {
++func run(opt options) (resultErr error) {
++	if opt.receiveWindow < 0 || opt.receiveWindow > 15*time.Minute {
++		return errors.New("receive observation window must not exceed 15 minutes")
++	}
++	if opt.receiveWindow > 0 && (!opt.receiveOnly || !opt.requireActiveSlot || !opt.ipv4PDN || opt.slot != 2 || opt.driverKind != "qrtr") {
++		return errors.New("receive observation window requires IPv4-only SWu, receive-only QRTR, and already-active physical slot 2")
++	}
+ 	if opt.ipv4PDN && (!opt.receiveOnly || !opt.requireActiveSlot) {
+ 		return errors.New("IPv4-only SWu requires -receive-only and -require-active-slot")
+ 	}
+@@ -284,17 +292,18 @@
+ 			},
+ 		}),
+ 		IMS: ims.ServiceConfig{
+-			Transport:          opt.transport,
+-			PrivateIdentity:    opt.privateID,
+-			PublicIdentity:     opt.publicID,
+-			HomeDomain:         opt.homeDomain,
+-			PhoneContextDomain: opt.phoneContext,
+-			UserAgent:          opt.userAgent,
+-			AccessNetworkInfo:  opt.pani,
+-			WLANNodeID:         opt.wlanNodeID,
+-			RegisterExpires:    opt.expires,
+-			SIPServerPort:      opt.sipPort,
+-			SIPTimers:          sipTimersFromOptions(opt),
++			Transport:                   opt.transport,
++			PrivateIdentity:             opt.privateID,
++			PublicIdentity:              opt.publicID,
++			HomeDomain:                  opt.homeDomain,
++			PhoneContextDomain:          opt.phoneContext,
++			UserAgent:                   opt.userAgent,
++			AccessNetworkInfo:           opt.pani,
++			WLANNodeID:                  opt.wlanNodeID,
++			RegisterExpires:             opt.expires,
++			DeregisterOwnContactOnClose: opt.receiveWindow > 0,
++			SIPServerPort:               opt.sipPort,
++			SIPTimers:                   sipTimersFromOptions(opt),
+ 		},
+ 	}
+ 
+@@ -303,6 +312,15 @@
+ 		return err
+ 	}
+ 	defer func() {
++		if opt.receiveWindow > 0 {
++			slog.Info("closing bounded receive window")
++			if err := client.Close(); err != nil {
++				resultErr = errors.Join(resultErr, err)
++				return
++			}
++			slog.Info("bounded receive window closed")
++			return
++		}
+ 		if err := client.Close(); err != nil {
+ 			slog.Warn("close client", "err", err)
+ 		}
+@@ -342,7 +360,18 @@
+ 		return nil
+ 	}
+ 
+-	<-ctx.Done()
++	if opt.receiveWindow > 0 {
++		timer := time.NewTimer(opt.receiveWindow)
++		defer timer.Stop()
++		select {
++		case <-timer.C:
++			slog.Info("bounded receive window elapsed")
++		case <-ctx.Done():
++			slog.Info("bounded receive window interrupted")
++		}
++	} else {
++		<-ctx.Done()
++	}
+ 	stop()
+ 	return nil
+ }
+--- a/client_test.go
++++ b/client_test.go
+@@ -1968,11 +1968,12 @@
+ 	}
+ }
+ 
+-func TestClientCloseDeregistersOnlyMultipleRegistrationFlow(t *testing.T) {
++func TestClientCloseDeregistersOnlyOwnedRegistrationFlow(t *testing.T) {
+ 	cleanupErr := errors.New("local transport cleanup")
+ 	tests := []struct {
+ 		name              string
+ 		multiple          bool
++		ownContact        bool
+ 		outbound          bool
+ 		setupRollback     bool
+ 		wantWrites        int
+@@ -1981,6 +1982,8 @@
+ 		wantProtocolError bool
+ 	}{
+ 		{name: "single registration keeps existing close behavior", wantWrites: 2},
++		{name: "explicit standalone cleanup removes its contact", ownContact: true, wantWrites: 3},
++		{name: "failed setup removes only the explicit standalone contact", ownContact: true, setupRollback: true, wantWrites: 3},
+ 		{name: "malformed authentication challenge remains an error", multiple: true, wantWrites: 3, deregisterStatus: 401, wantProtocolError: true},
+ 		{name: "remote 503 does not fail local close", multiple: true, wantWrites: 3, deregisterStatus: 503},
+ 		{name: "remote 503 preserves local cleanup failure", multiple: true, wantWrites: 3, deregisterStatus: 503, cleanupErr: cleanupErr},
+@@ -1995,6 +1998,7 @@
+ 			transport := newGatedCancelTransport(5062, 5060)
+ 			transport.closeErr = tt.cleanupErr
+ 			nonce := testNonce()
++			var registeredContact string
+ 			var group *registration.Group
+ 			if tt.multiple {
+ 				group = NewRegistrationGroup()
+@@ -2009,6 +2013,7 @@
+ 				case 1:
+ 					transport.queueRead(newUnauthorizedRegisterResponse(req, nonce))
+ 				case 2:
++					registeredContact, _ = imssip.AddressURIAndParams(req.Header("Contact"))
+ 					resp := newIMSResponse(req, 200, "OK")
+ 					if tt.multiple {
+ 						if tt.outbound {
+@@ -2018,13 +2023,16 @@
+ 					}
+ 					transport.queueRead(resp)
+ 				case 3:
+-					if !tt.multiple {
++					if !tt.multiple && !tt.ownContact {
+ 						t.Fatalf("unexpected deregistration for a single registration")
+ 					}
+ 					if got := req.Header("Contact"); got == "*" {
+ 						t.Fatal("deregister Contact = *, want current flow only")
+ 					}
+-					_, params := imssip.AddressURIAndParams(req.Header("Contact"))
++					uri, params := imssip.AddressURIAndParams(req.Header("Contact"))
++					if tt.ownContact && (uri == "" || uri != registeredContact) {
++						t.Fatalf("deregister URI = %q, want the accepted contact %q", uri, registeredContact)
++					}
+ 					wantRegID := ""
+ 					if tt.outbound {
+ 						wantRegID = "1"
+@@ -2050,6 +2058,7 @@
+ 				t.Fatalf("session.Open() error = %v", err)
+ 			}
+ 			regCfg := testRegistrationConfig(transport)
++			regCfg.DeregisterOwnContact = tt.ownContact
+ 			if tt.multiple {
+ 				regCfg.RegistrationGroup = group
+ 				regCfg.RegistrationID = 1
+@@ -2066,7 +2075,7 @@
+ 
+ 			if tt.setupRollback {
+ 				setup := &connectSetup{
+-					imsCfg: ServiceConfig{RegistrationGroup: group},
++					imsCfg: ServiceConfig{RegistrationGroup: group, DeregisterOwnContactOnClose: tt.ownContact},
+ 					ims:    imsStack{sip: sess, reg: reg},
+ 				}
+ 				if err := setup.closeIMS(); err != nil {
+@@ -2076,7 +2085,7 @@
+ 				client := newReadyClient(t, Config{
+ 					Terminal: TerminalInfo{ID: testIMEI},
+ 					Access:   VoWiFi(VoWiFiConfig{}),
+-					IMS:      ServiceConfig{RegistrationGroup: group},
++					IMS:      ServiceConfig{RegistrationGroup: group, DeregisterOwnContactOnClose: tt.ownContact},
+ 				})
+ 				setClientActive(t, client, &activeConn{
+ 					scope: newConnectionScope(),
+--- a/ipsec/transport/netstack.go
++++ b/ipsec/transport/netstack.go
+@@ -606,13 +606,21 @@
+ 	}
+ 	if inner, recognized, valid := n.unprotect(pkt); recognized {
+ 		if valid {
++			proto, _, _, srcPort, dstPort := netstackPacketFlow(inner)
++			n.session.Logger().Debug("IMS inner IPsec accepted transport packet",
++				"protocol", proto, "src_port", srcPort, "dst_port", dstPort)
+ 			n.inject(inner)
++		} else {
++			n.session.Logger().Debug("IMS inner IPsec rejected packet", "outer_protocol", pkt.IP.Protocol)
+ 		}
+ 		return true
+ 	}
+ 	protocol, _, dstIP, _, dstPort := netstackPacketFlow(pkt)
+ 	if protocol != packet.ProtocolTCP && protocol != packet.ProtocolUDP &&
+ 		protocol != packet.ProtocolICMP && protocol != packet.ProtocolICMPv6 {
++		if protocol == packet.ProtocolESP {
++			n.session.Logger().Debug("IMS inner IPsec unmatched ESP packet")
++		}
+ 		return false
+ 	}
+ 	n.mu.Lock()
+@@ -627,6 +635,7 @@
+ 	_, local = n.addresses[dstIP.String()]
+ 	n.mu.Unlock()
+ 	if protected && protocol != packet.ProtocolICMP && protocol != packet.ProtocolICMPv6 {
++		n.session.Logger().Debug("IMS transport rejected plaintext on protected port", "protocol", protocol, "dst_port", dstPort)
+ 		return true
+ 	}
+ 	if !local {
+--- /dev/null
++++ b/examples/receive_window_test.go
+@@ -0,0 +1,27 @@
++//go:build linux
++
++package main
++
++import (
++	"strings"
++	"testing"
++	"time"
++)
++
++func TestBoundedReceiveWindowPolicy(t *testing.T) {
++	for _, tc := range []struct {
++		options options
++		want    string
++	}{
++		{options{receiveWindow: -time.Second}, "must not exceed"},
++		{options{receiveWindow: 16 * time.Minute}, "must not exceed"},
++		{options{receiveWindow: time.Second, slot: 2, driverKind: "qrtr"}, "requires IPv4-only"},
++		{options{receiveWindow: time.Second, slot: 1, driverKind: "qrtr", receiveOnly: true, requireActiveSlot: true, ipv4PDN: true}, "physical slot 2"},
++		{options{receiveWindow: time.Second, slot: 2, driverKind: "qrtr", receiveOnly: true, requireActiveSlot: true, ipv4PDN: true, sendTo: "disabled"}, "forbids outgoing SMS"},
++		{options{receiveWindow: time.Second, slot: 2, driverKind: "qrtr", receiveOnly: true, requireActiveSlot: true, ipv4PDN: true}, "-imei is required"},
++	} {
++		if err := run(tc.options); err == nil || !strings.Contains(err.Error(), tc.want) {
++			t.Fatalf("got %v; want pre-device rejection containing %q", err, tc.want)
++		}
++	}
++}

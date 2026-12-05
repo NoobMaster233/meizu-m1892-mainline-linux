@@ -1,0 +1,125 @@
+diff --git a/sim/card.go b/sim/card.go
+index c78482a..cd1642e 100644
+--- a/sim/card.go
++++ b/sim/card.go
+@@ -235,7 +235,7 @@ func (u *Card) load(ctx context.Context) error {
+ 		u.logger.Debug("reading EFPSISMSC from USIM failed", "err", err)
+ 	}
+ 	if err := u.loadISIM(ctx); err != nil {
+-		u.logger.Debug("skipping ISIM load", "err", err)
++		u.logger.Debug("ISIM metadata incomplete", "err", err)
+ 	}
+ 
+ 	u.logger.Debug(
+@@ -278,8 +278,20 @@ func (u *Card) loadISIM(ctx context.Context) error {
+ 	} else {
+ 		u.logger.Debug("reading EF_DOMAIN failed", "err", err)
+ 	}
++	if homeDomain == "" && strings.Contains(privateIdentity, "@") {
++		if _, domain, ok := strings.Cut(privateIdentity, "@"); ok {
++			homeDomain = domain
++		}
++	}
+ 	impu, err := isimApp.FirstText(ctx, fileEFIMPU)
+ 	if err != nil {
++		// An existing but unpopulated IMPU must not discard successfully read
++		// IMPI/domain metadata. Retain the old all-or-nothing behavior for
++		// genuine transport/access errors, which may signal card replacement.
++		if errors.Is(err, command.ErrNoPopulatedRecord) {
++			u.privateIdentity = privateIdentity
++			u.homeDomain = homeDomain
++		}
+ 		return fmt.Errorf("reading EF_IMPU: %w", err)
+ 	}
+ 	publicIdentity := impu.String()
+@@ -289,14 +301,9 @@ func (u *Card) loadISIM(ctx context.Context) error {
+ 	} else {
+ 		u.logger.Debug("reading EFPSISMSC from ISIM failed", "err", err)
+ 	}
+-	if homeDomain == "" && strings.Contains(privateIdentity, "@") {
+-		if _, domain, ok := strings.Cut(privateIdentity, "@"); ok {
+-			homeDomain = domain
+-		}
+-	}
+ 	u.privateIdentity = privateIdentity
+-	u.publicIdentity = publicIdentity
+ 	u.homeDomain = homeDomain
++	u.publicIdentity = publicIdentity
+ 	u.serviceCenter = serviceCenter
+ 	return nil
+ }
+diff --git a/sim/command/app.go b/sim/command/app.go
+index 4593efe..0685fcc 100644
+--- a/sim/command/app.go
++++ b/sim/command/app.go
+@@ -23,6 +23,10 @@ type App struct {
+ 	AID    []byte
+ }
+ 
++// ErrNoPopulatedRecord distinguishes an existing file without a usable text
++// record from a transport failure or an unavailable file.
++var ErrNoPopulatedRecord = errors.New("no populated record")
++
+ func (c FindAID) Run(ctx context.Context, r simcard.Reader) ([]byte, error) {
+ 	apps, err := r.ListApplications(ctx)
+ 	if err != nil {
+@@ -126,7 +130,7 @@ func (a App) FirstText(ctx context.Context, path []byte) (simfile.Text, error) {
+ 			return value, nil
+ 		}
+ 	}
+-	return "", fmt.Errorf("reading text records from file %X: no populated record", path)
++	return "", fmt.Errorf("reading text records from file %X: %w", path, ErrNoPopulatedRecord)
+ }
+ 
+ func (a App) file(path []byte) simcard.FileRef {
+diff --git a/sim/isim_partial_test.go b/sim/isim_partial_test.go
+new file mode 100644
+index 0000000..4577458
+--- /dev/null
++++ b/sim/isim_partial_test.go
+@@ -0,0 +1,45 @@
++package sim_test
++
++import (
++	"bytes"
++	"context"
++	"testing"
++
++	"github.com/damonto/wwan-go/qcom"
++	"github.com/damonto/wwan-go/sim"
++)
++
++func TestEmptyIMPUDoesNotDiscardValidPrivateIdentity(t *testing.T) {
++	tx := newUSIMISIMTransport()
++	aid := []byte{0xa0, 0, 0, 0, 0x87, 0x10, 0x04}
++	key := simFileKey(qcom.SessionNonProvisioningSlot1, aid, []byte{0x3f, 0, 0x7f, 0xff, 0x6f, 0x04})
++	file := tx.files[key]
++	file.rows = map[uint16][]byte{1: bytes.Repeat([]byte{0xff}, 32)}
++	tx.files[key] = file
++	client, err := qcom.NewClient(tx, qcom.WithSlot(1))
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() {
++		if err := client.Close(); err != nil {
++			t.Error(err)
++		}
++	})
++	reader, err := sim.NewQCOM(client)
++	if err != nil {
++		t.Fatal(err)
++	}
++	card, err := sim.New(context.Background(), reader, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if card.PrivateIdentity() != "alice@ims.example.com" {
++		t.Fatal("empty IMPU discarded valid IMPI")
++	}
++	if card.HomeDomain() != "ims.example.com" {
++		t.Fatal("home domain not preserved/derived from valid IMPI")
++	}
++	if card.PublicIdentity() != "" {
++		t.Fatal("invented a public identity for an empty IMPU")
++	}
++}
