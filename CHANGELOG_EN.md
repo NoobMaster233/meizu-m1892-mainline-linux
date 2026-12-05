@@ -14,6 +14,10 @@ files and messages stay in place. [Download and update guide](MAINTENANCE_EN.md)
   report live charging status to desktop applications through UPower.
 - **Recovery and builds:** Updated boot-time filesystem checks, watchdog
   settings, and component build recipes. See the [build guide](BUILD_EN.md).
+- **Messaging source:** The optional [Wi-Fi receiver](WIFI_SMS_EN.md) is
+  separate from carrier configuration. Owners choose an already active SIM
+  slot. Spacebar uses one inbox; data, roaming and the default SIM stay under
+  the existing system settings.
 
 ## 2026.10 · First installation preview
 

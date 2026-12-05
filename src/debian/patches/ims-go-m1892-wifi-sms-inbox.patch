@@ -1,0 +1,1119 @@
+diff --git a/config.go b/config.go
+index 44dbdeb..d7df961 100644
+--- a/config.go
++++ b/config.go
+@@ -1,6 +1,7 @@
+ package ims
+ 
+ import (
++	"context"
+ 	"errors"
+ 	"fmt"
+ 	"log/slog"
+@@ -30,6 +31,9 @@ type Config struct {
+ 	Terminal          TerminalInfo
+ 	Access            AccessConfig
+ 	IMS               ServiceConfig
++	// ValidateSIM runs before each new access is opened. When set, refresh
++	// the SIM snapshot so a removed or changed profile cannot reuse it.
++	ValidateSIM func(context.Context, Card) error
+ 
+ 	smsRequestStatusReport bool
+ }
+@@ -56,6 +60,8 @@ func (ti TerminalInfo) trimmed() TerminalInfo {
+ }
+ 
+ type ServiceConfig struct {
++	SMSOnly            bool
++	AcceptIncomingSMS  func(context.Context, imssms.Incoming) error
+ 	Transport          string
+ 	PrivateIdentity    string
+ 	PublicIdentity     string
+diff --git a/connection.go b/connection.go
+index 5234c91..c34760e 100644
+--- a/connection.go
++++ b/connection.go
+@@ -285,13 +285,10 @@ func (c *Client) ensureReady(ctx context.Context) error {
+ 	var cfg Config
+ 	c.withStateLock(func(s *clientState) {
+ 		ready = c.card != nil
+-		if ready {
+-			return
+-		}
+ 		reader = c.reader
+ 		cfg = c.cfg
+ 	})
+-	if ready {
++	if ready && cfg.ValidateSIM == nil {
+ 		return nil
+ 	}
+ 
+@@ -299,6 +296,11 @@ func (c *Client) ensureReady(ctx context.Context) error {
+ 	if err != nil {
+ 		return fmt.Errorf("loading USIM: %w", err)
+ 	}
++	if cfg.ValidateSIM != nil {
++		if err := cfg.ValidateSIM(ctx, card); err != nil {
++			return fmt.Errorf("checking active SIM policy: %w", err)
++		}
++	}
+ 	readyCfg, err := cfg.normalized(card)
+ 	if err != nil {
+ 		return err
+@@ -312,7 +314,7 @@ func (c *Client) ensureReady(ctx context.Context) error {
+ 	var closed bool
+ 	c.withStateLock(func(s *clientState) {
+ 		closed = s.closed
+-		if c.card == nil {
++		if c.card == nil || cfg.ValidateSIM != nil {
+ 			c.card = card
+ 			c.cfg = readyCfg
+ 			c.logger = readyCfg.Logger.With("component", "ims-go")
+diff --git a/examples/iwlan_message_queue.go b/examples/iwlan_message_queue.go
+new file mode 100644
+index 0000000..888640e
+--- /dev/null
++++ b/examples/iwlan_message_queue.go
+@@ -0,0 +1,63 @@
++//go:build linux
++
++package main
++
++import (
++	"crypto/sha256"
++	"errors"
++	"fmt"
++	"os"
++	"path/filepath"
++	"syscall"
++)
++
++const unifiedQueue = "/var/lib/m1892-iwlan-sms"
++
++func checkUnifiedQueue() error {
++	info, err := os.Lstat(unifiedQueue)
++	if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 ||
++		info.Sys().(*syscall.Stat_t).Uid != 0 {
++		return errors.New("ModemManager handoff needs a private root-owned queue")
++	}
++	return nil
++}
++
++// Commit one original RP-DATA TPDU before acknowledging delivery. ModemManager
++// understands the complete SMS PDU and reassembles any multipart SMS itself.
++func queueIWLANPart(dir string, tpdu []byte) error {
++	if len(tpdu) < 1 || len(tpdu) > 511 {
++		return errors.New("invalid received SMS PDU length")
++	}
++	digest := sha256.Sum256(tpdu)
++	path := filepath.Join(dir, fmt.Sprintf("%x.pdu", digest[:16]))
++	if f, err := os.Lstat(path + ".done"); err == nil {
++		if f.Mode().IsRegular() && f.Size() == 0 {
++			return nil
++		}
++		return errors.New("invalid Wi-Fi SMS receipt marker")
++	} else if !errors.Is(err, os.ErrNotExist) {
++		return err
++	}
++
++	tmp, err := os.CreateTemp(dir, ".part-")
++	if err != nil {
++		return err
++	}
++	defer os.Remove(tmp.Name())
++	pdu := make([]byte, 1, len(tpdu)+1) // SMSC length zero: address not part of TPDU.
++	pdu = append(pdu, tpdu...)
++	_, writeErr := tmp.Write(pdu)
++	if err := errors.Join(writeErr, tmp.Sync(), tmp.Close()); err != nil {
++		return err
++	}
++	if err := os.Link(tmp.Name(), path); err != nil && !errors.Is(err, os.ErrExist) {
++		return err
++	}
++	// Also sync when another delivery already linked this part.
++	fd, err := os.Open(dir)
++	if err != nil {
++		return err
++	}
++	defer fd.Close()
++	return fd.Sync()
++}
+diff --git a/examples/iwlan_message_queue_test.go b/examples/iwlan_message_queue_test.go
+new file mode 100644
+index 0000000..a68138e
+--- /dev/null
++++ b/examples/iwlan_message_queue_test.go
+@@ -0,0 +1,46 @@
++//go:build linux
++
++package main
++
++import (
++	"bytes"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++)
++
++func TestIWLANQueuePersistsAndDoesNotReplayAcknowledgedPart(t *testing.T) {
++	dir := t.TempDir()
++	part := []byte{1, 42, 19} // synthetic fixture; no subscriber data
++	for i := 0; i < 2; i++ {
++		if err := queueIWLANPart(dir, part); err != nil {
++			t.Fatal(err)
++		}
++	}
++	items, err := os.ReadDir(dir)
++	if err != nil || len(items) != 1 || !strings.HasSuffix(items[0].Name(), ".pdu") {
++		t.Fatal("expected one private queued part")
++	}
++	file := filepath.Join(dir, items[0].Name())
++	got, err := os.ReadFile(file)
++	if err != nil || !bytes.Equal(got, append([]byte{0}, part...)) {
++		t.Fatal("queue did not preserve original PDU")
++	}
++	info, err := os.Stat(file)
++	if err != nil || info.Mode().Perm() != 0600 {
++		t.Fatal("queued content is not private")
++	}
++	if err := os.WriteFile(file+".done", nil, 0600); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Remove(file); err != nil {
++		t.Fatal(err)
++	}
++	if err := queueIWLANPart(dir, part); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := os.Stat(file); !os.IsNotExist(err) {
++		t.Fatal("already consumed part was queued again")
++	}
++}
+diff --git a/examples/main.go b/examples/main.go
+index 55fdbf5..ae1e9ef 100644
+--- a/examples/main.go
++++ b/examples/main.go
+@@ -53,13 +53,15 @@ type options struct {
+ 	ccidTCPListen     string
+ 	apduTimeout       time.Duration
+ 	slot              int
++	slotExplicit      bool
+ 	requireActiveSlot bool
+ 	inspectSIM        bool
+ 	receiveOnly       bool
++	wifiSMSInbox      bool
++	checkWifiSMS      bool
+ 	ipv4PDN           bool
+ 	receiveWindow     time.Duration
+ 	deregisterBudget  time.Duration
+-	inspectDeviceIDs  string
+ 	imei              string
+ 	epdgAddr          string
+ 	transport         string
+@@ -121,10 +123,11 @@ func parseFlags() options {
+ 	flag.BoolVar(&opt.requireActiveSlot, "require-active-slot", false, "refuse to switch or guess physical SIM slot mappings")
+ 	flag.BoolVar(&opt.inspectSIM, "inspect-sim", false, "read selected SIM metadata without network registration or authentication")
+ 	flag.BoolVar(&opt.receiveOnly, "receive-only", false, "forbid outgoing SMS, USSD and SIM bridge operations before opening a device")
++	flag.BoolVar(&opt.wifiSMSInbox, "wifi-sms-inbox", false, "receive Wi-Fi text messages into the system SMS queue with a local SIM profile")
++	flag.BoolVar(&opt.checkWifiSMS, "check-wifi-sms-config", false, "validate the local Wi-Fi SMS configuration without opening a modem or network")
+ 	flag.BoolVar(&opt.ipv4PDN, "iwlan-ipv4-only", false, "require IPv4 IMS over SWu; only for a receive-only, active-slot experiment")
+ 	flag.DurationVar(&opt.receiveWindow, "receive-window", 0, "bounded receive observation after registration, with local-contact deregistration on exit")
+ 	flag.DurationVar(&opt.deregisterBudget, "own-contact-deregister-retry-budget", 0, "allow one current-contact cleanup retry after a network 503 Retry-After (bounded; receive window only)")
+-	flag.StringVar(&opt.inspectDeviceIDs, "inspect-device-identities", "", "query primary/secondary DMS identities and save only secondary IMEI to a new private file; no network registration")
+ 	flag.StringVar(&opt.imei, "imei", "", "UE IMEI used for SWu authentication")
+ 	flag.StringVar(&opt.epdgAddr, "epdg", "", "optional ePDG host:port or host; default uses MCC/MNC from the card")
+ 	flag.StringVar(&opt.transport, "transport", "", "IMS SIP transport override: tcp or udp")
+@@ -155,6 +158,11 @@ func parseFlags() options {
+ 	flag.StringVar(&opt.sendText, "send-text", "", "text body for one test SMS")
+ 	flag.StringVar(&opt.ussdCode, "ussd", "", "USSD code to dial, for example *100#")
+ 	flag.Parse()
++	flag.Visit(func(f *flag.Flag) {
++		if f.Name == "slot" {
++			opt.slotExplicit = true
++		}
++	})
+ 	return opt
+ }
+ 
+@@ -199,8 +207,8 @@ func run(opt options) (resultErr error) {
+ 	if opt.receiveWindow < 0 || opt.receiveWindow > 15*time.Minute {
+ 		return errors.New("receive observation window must not exceed 15 minutes")
+ 	}
+-	if opt.receiveWindow > 0 && (!opt.receiveOnly || !opt.requireActiveSlot || !opt.ipv4PDN || opt.slot != 2 || opt.driverKind != "qrtr") {
+-		return errors.New("receive observation window requires IPv4-only SWu, receive-only QRTR, and already-active physical slot 2")
++	if opt.receiveWindow > 0 && (!opt.receiveOnly || !opt.requireActiveSlot || !opt.ipv4PDN || !validM1892Slot(opt.slot) || opt.driverKind != "qrtr") {
++		return errors.New("receive observation window requires IPv4-only SWu, receive-only QRTR, and an active physical slot 1 or 2")
+ 	}
+ 	if opt.ipv4PDN && (!opt.receiveOnly || !opt.requireActiveSlot) {
+ 		return errors.New("IPv4-only SWu requires -receive-only and -require-active-slot")
+@@ -210,8 +218,15 @@ func run(opt options) (resultErr error) {
+ 	}
+ 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+ 	defer stop()
+-	if opt.inspectDeviceIDs != "" {
+-		return inspectDeviceIdentities(ctx, opt)
++	if opt.checkWifiSMS {
++		_, err := loadWifiSMSProfile(opt.carrierConfigDir)
++		if err == nil {
++			fmt.Println("Wi-Fi SMS configuration is valid")
++		}
++		return err
++	}
++	if opt.wifiSMSInbox {
++		return runWifiSMSInbox(ctx, opt)
+ 	}
+ 
+ 	if opt.listReaders {
+@@ -405,56 +420,6 @@ func inspectSelectedSIM(ctx context.Context, opt options) (resultErr error) {
+ 	})
+ }
+ 
+-func inspectDeviceIdentities(ctx context.Context, opt options) (resultErr error) {
+-	if opt.driverKind != "qrtr" {
+-		return errors.New("device identity inspection requires QRTR")
+-	}
+-	parent, err := os.Stat(filepath.Dir(opt.inspectDeviceIDs))
+-	if err != nil || !parent.IsDir() || parent.Mode().Perm()&0077 != 0 {
+-		return errors.New("identity output requires a private directory")
+-	}
+-	transport, err := wwanqrtr.Open(ctx)
+-	if err != nil {
+-		return err
+-	}
+-	client, err := qcom.NewClient(transport)
+-	if err != nil {
+-		return errors.Join(err, transport.Close())
+-	}
+-	defer func() { resultErr = errors.Join(resultErr, client.Close()) }()
+-	var identities [2]string
+-	for i, sub := range []qcom.DMSSubscription{qcom.DMSSubscriptionPrimary, qcom.DMSSubscriptionSecondary} {
+-		if err = client.DMSBindSubscription(ctx, sub); err != nil {
+-			return err
+-		}
+-		binding, err := client.DMSBoundSubscription(ctx)
+-		if err != nil {
+-			return err
+-		}
+-		if !binding.SubscriptionKnown || binding.Subscription != sub {
+-			return errors.New("DMS subscription readback mismatch")
+-		}
+-		ids, err := client.SerialNumbers(ctx)
+-		if err != nil {
+-			return err
+-		}
+-		if !ids.IMEIKnown || len(ids.IMEI) != 15 || strings.Trim(ids.IMEI, "0123456789") != "" {
+-			return errors.New("DMS did not return a valid IMEI")
+-		}
+-		identities[i] = ids.IMEI
+-	}
+-	f, err := os.OpenFile(opt.inspectDeviceIDs, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0600)
+-	if err != nil {
+-		return err
+-	}
+-	_, writeErr := fmt.Fprintln(f, identities[1])
+-	if err = errors.Join(writeErr, f.Sync(), f.Close()); err != nil {
+-		return err
+-	}
+-	fmt.Printf("DMS_IDENTITIES_CHECK primary_valid=true secondary_valid=true equal=%t values_omitted=true network_registration=false\n", identities[0] == identities[1])
+-	return nil
+-}
+-
+ func connectWithWFCUserActionPolling(ctx context.Context, connect func(context.Context) error, interval time.Duration) error {
+ 	return connectWithWFCServiceFlow(ctx, connect, interval, consoleWFCServiceFlow)
+ }
+diff --git a/examples/receive_window_test.go b/examples/receive_window_test.go
+index 3c19887..64ae753 100644
+--- a/examples/receive_window_test.go
++++ b/examples/receive_window_test.go
+@@ -17,9 +17,10 @@ func TestBoundedReceiveWindowPolicy(t *testing.T) {
+ 		{options{receiveWindow: -time.Second}, "must not exceed"},
+ 		{options{receiveWindow: 16 * time.Minute}, "must not exceed"},
+ 		{options{receiveWindow: time.Second, slot: 2, driverKind: "qrtr"}, "requires IPv4-only"},
+-		{options{receiveWindow: time.Second, slot: 1, driverKind: "qrtr", receiveOnly: true, requireActiveSlot: true, ipv4PDN: true}, "physical slot 2"},
++		{options{receiveWindow: time.Second, slot: 3, driverKind: "qrtr", receiveOnly: true, requireActiveSlot: true, ipv4PDN: true}, "physical slot 1 or 2"},
+ 		{options{receiveWindow: time.Second, slot: 2, driverKind: "qrtr", receiveOnly: true, requireActiveSlot: true, ipv4PDN: true, sendTo: "disabled"}, "forbids outgoing SMS"},
+ 		{options{receiveWindow: time.Second, slot: 2, driverKind: "qrtr", receiveOnly: true, requireActiveSlot: true, ipv4PDN: true}, "-imei is required"},
++		{options{receiveWindow: time.Second, slot: 1, driverKind: "qrtr", receiveOnly: true, requireActiveSlot: true, ipv4PDN: true}, "-imei is required"},
+ 	} {
+ 		if err := run(tc.options); err == nil || !strings.Contains(err.Error(), tc.want) {
+ 			t.Fatalf("got %v; want pre-device rejection containing %q", err, tc.want)
+diff --git a/examples/wifi_sms_service.go b/examples/wifi_sms_service.go
+new file mode 100644
+index 0000000..c135e45
+--- /dev/null
++++ b/examples/wifi_sms_service.go
+@@ -0,0 +1,385 @@
++//go:build linux
++
++package main
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"errors"
++	"io"
++	"log/slog"
++	"net"
++	"net/netip"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++	"syscall"
++	"time"
++
++	"github.com/damonto/ims-go"
++	imssms "github.com/damonto/ims-go/ims/sms"
++	"github.com/damonto/ims-go/swu/tunnel"
++	ts43 "github.com/damonto/ts43-go"
++	"github.com/damonto/wwan-go/qcom"
++	wwanqrtr "github.com/damonto/wwan-go/qcom/qrtr"
++	"golang.org/x/sys/unix"
++)
++
++// This is the wireless interface of the M1892 board port. SIM and carrier
++// choices are supplied independently, from the local opt-in configuration.
++const wifiSMSInterface = "wlan0"
++
++type wifiSMSSettings struct {
++	Slot     int    `json:"slot"`
++	IPv4Only bool   `json:"ipv4Only"`
++	SIMICCID string `json:"iccid,omitempty"`
++}
++
++type wifiSMSCarrier struct {
++	MCC  string `json:"mcc"`
++	MNC  string `json:"mnc"`
++	EPDG string `json:"epdg"`
++}
++
++type wifiSMSProfile struct {
++	settings wifiSMSSettings
++	carrier  wifiSMSCarrier
++	profiles ims.CarrierProfiles
++}
++
++func validM1892Slot(slot int) bool { return slot == 1 || slot == 2 }
++
++func digits(value string, min, max int) bool {
++	return len(value) >= min && len(value) <= max && strings.Trim(value, "0123456789") == ""
++}
++
++func carrierHost(value string) (string, bool) {
++	value = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(value), "."))
++	if len(value) == 0 || len(value) > 253 || !strings.Contains(value, ".") {
++		return "", false
++	}
++	labels := strings.Split(value, ".")
++	tld := labels[len(labels)-1]
++	if tld == "local" || digits(tld, 1, 63) {
++		return "", false
++	}
++	for _, label := range labels {
++		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
++			return "", false
++		}
++		for _, c := range label {
++			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
++				return "", false
++			}
++		}
++	}
++	return value, true
++}
++
++func parseWifiSMSProfile(settings, carriers []byte) (wifiSMSProfile, error) {
++	var profile wifiSMSProfile
++	decoder := json.NewDecoder(bytes.NewReader(settings))
++	decoder.DisallowUnknownFields()
++	if decoder.Decode(&profile.settings) != nil || decoder.Decode(new(any)) != io.EOF {
++		return profile, errors.New("invalid Wi-Fi SMS service configuration")
++	}
++	p := profile.settings
++	if !validM1892Slot(p.Slot) || (p.SIMICCID != "" && !digits(p.SIMICCID, 18, 22)) {
++		return profile, errors.New("choose an explicit physical SIM slot and, optionally, a valid ICCID")
++	}
++	var entries []wifiSMSCarrier
++	if json.Unmarshal(carriers, &entries) != nil || len(entries) != 1 {
++		return profile, errors.New("configure exactly one carrier profile for the selected SIM")
++	}
++	profile.carrier = entries[0]
++	host, ok := carrierHost(profile.carrier.EPDG)
++	if !ok || !digits(profile.carrier.MCC, 3, 3) || !digits(profile.carrier.MNC, 2, 3) {
++		return profile, errors.New("carrier profile must supply a valid MCC, MNC and ePDG hostname")
++	}
++	profile.carrier.EPDG = host
++	if err := json.Unmarshal(carriers, &profile.profiles); err != nil {
++		return profile, errors.New("invalid IMS carrier configuration")
++	}
++	return profile, nil
++}
++
++func loadWifiSMSProfile(dir string) (wifiSMSProfile, error) {
++	empty := wifiSMSProfile{}
++	st, err := os.Lstat(dir)
++	if !filepath.IsAbs(dir) || err != nil || !st.IsDir() || st.Mode().Perm() != 0700 ||
++		st.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
++		return empty, errors.New("Wi-Fi SMS configuration requires a private absolute directory")
++	}
++	read := func(name string) ([]byte, error) {
++		f, err := os.OpenFile(filepath.Join(dir, name), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
++		if err != nil {
++			return nil, errors.New("required Wi-Fi SMS configuration file is missing or unsafe")
++		}
++		defer f.Close()
++		st, err := f.Stat()
++		if err != nil || !st.Mode().IsRegular() || st.Mode().Perm() != 0600 ||
++			st.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) || st.Size() > 64*1024 {
++			return nil, errors.New("Wi-Fi SMS files must be private, regular configuration files")
++		}
++		data, err := io.ReadAll(io.LimitReader(f, 64*1024+1))
++		if err != nil || len(data) > 64*1024 {
++			return nil, errors.New("could not read Wi-Fi SMS configuration")
++		}
++		return data, nil
++	}
++	settings, err := read("service.json")
++	if err != nil {
++		return empty, err
++	}
++	carriers, err := read("ims.json")
++	if err != nil {
++		return empty, err
++	}
++	return parseWifiSMSProfile(settings, carriers)
++}
++
++func physicalSIMMatches(p wifiSMSProfile, mcc, mnc, iccid string) bool {
++	iccid = strings.TrimRight(iccid, "Ff")
++	return mcc == p.carrier.MCC && mnc == p.carrier.MNC && digits(iccid, 18, 22) &&
++		(p.settings.SIMICCID == "" || iccid == p.settings.SIMICCID)
++}
++
++func dmsSubscriptionForSlot(logical uint8) (qcom.DMSSubscription, error) {
++	switch logical {
++	case 1:
++		return qcom.DMSSubscriptionPrimary, nil
++	case 2:
++		return qcom.DMSSubscriptionSecondary, nil
++	default:
++		return 0, errors.New("unsupported logical SIM mapping")
++	}
++}
++
++type wifiSMSDMS interface {
++	DMSBindSubscription(context.Context, qcom.DMSSubscription) error
++	DMSBoundSubscription(context.Context) (qcom.DMSGetBindSubscriptionResponse, error)
++	SerialNumbers(context.Context) (qcom.DMSSerialNumbers, error)
++}
++
++func readWifiSMSIdentity(ctx context.Context, radio wifiSMSDMS, logical uint8) (string, error) {
++	sub, err := dmsSubscriptionForSlot(logical)
++	if err != nil {
++		return "", err
++	}
++	if err := radio.DMSBindSubscription(ctx, sub); err != nil {
++		return "", errors.New("cannot bind the selected logical subscription")
++	}
++	bound, err := radio.DMSBoundSubscription(ctx)
++	if err != nil || !bound.SubscriptionKnown || bound.Subscription != sub {
++		return "", errors.New("logical subscription binding was not verified")
++	}
++	numbers, err := radio.SerialNumbers(ctx)
++	if err != nil || !numbers.IMEIKnown || !digits(numbers.IMEI, 15, 15) {
++		return "", errors.New("could not read a verified device identity for the selected subscription")
++	}
++	return numbers.IMEI, nil
++}
++
++func wifiSMSOptionsOK(opt options) bool {
++	return opt.driverKind == "qrtr" && opt.requireActiveSlot && opt.receiveOnly &&
++		!opt.debug && !opt.slotExplicit && !opt.inspectSIM && !opt.listReaders &&
++		opt.imei == "" && opt.epdgAddr == "" && opt.receiveWindow == 0 && opt.deregisterBudget == 0 &&
++		!opt.ipv4PDN && opt.privateID == "" && opt.publicID == "" && opt.homeDomain == "" &&
++		opt.sendTo == "" && opt.sendText == "" && opt.ussdCode == "" && opt.ccidTCPListen == ""
++}
++
++func runWifiSMSInbox(ctx context.Context, opt options) error {
++	if !wifiSMSOptionsOK(opt) {
++		return errors.New("Wi-Fi SMS inbox requires QRTR, an already active SIM and receive-only operation; configure the slot and carrier in the profile")
++	}
++	model, err := os.ReadFile("/proc/device-tree/model")
++	if os.Geteuid() != 0 || err != nil || strings.TrimRight(string(model), "\x00\n") != "Meizu 16th Plus (M1892)" {
++		return errors.New("Wi-Fi SMS inbox requires the M1892 system service")
++	}
++	profile, err := loadWifiSMSProfile(opt.carrierConfigDir)
++	if err != nil {
++		return err
++	}
++	if err := checkUnifiedQueue(); err != nil {
++		return err
++	}
++	startup, cancel := context.WithTimeout(ctx, 15*time.Second)
++	defer cancel()
++	transport, err := wwanqrtr.Open(startup)
++	if err != nil {
++		return errors.New("could not open the integrated QRTR modem")
++	}
++	radio, err := qcom.NewClient(transport, qcom.WithSlot(uint8(profile.settings.Slot)), qcom.WithRequireActiveSlot())
++	if err != nil {
++		_ = transport.Close()
++		return errors.New("could not initialize the selected SIM reader")
++	}
++	if err = radio.ActivateSlot(startup); err != nil {
++		_ = radio.Close()
++		return errors.New("the selected physical SIM slot is not already active")
++	}
++	logical := radio.LogicalSlot()
++	id, err := readWifiSMSIdentity(startup, radio, logical)
++	if err != nil {
++		_ = radio.Close()
++		return err
++	}
++	reader, err := openQCOMAdapter(radio)
++	if err != nil {
++		return errors.New("could not use the selected SIM reader")
++	}
++	cancel()
++	var simMu sync.Mutex
++	var selectedICCID string
++	cfg := ims.Config{
++		Carriers:          &profile.profiles,
++		WFC:               &ts43.WFCConfigs{}, // Provisioning is managed outside this receive service.
++		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
++		Terminal:          ims.TerminalInfo{ID: id, Vendor: "Meizu", Model: "M1892"},
++		ReconnectDelay:    90 * time.Second,
++		ReconnectMaxDelay: 15 * time.Minute,
++		ValidateSIM: func(ctx context.Context, card ims.Card) error {
++			simMu.Lock()
++			defer simMu.Unlock()
++			if !physicalSIMMatches(profile, card.MCC(), card.MNC(), card.ICCID()) ||
++				radio.ActivateSlot(ctx) != nil || radio.LogicalSlot() != logical {
++				return errors.New("selected SIM no longer matches the verified slot and carrier")
++			}
++			iccid := strings.TrimRight(card.ICCID(), "Ff")
++			if selectedICCID != "" && selectedICCID != iccid {
++				return errors.New("selected SIM changed")
++			}
++			selectedICCID = iccid
++			return nil
++		},
++		Access: ims.VoWiFi(ims.VoWiFiConfig{
++			EPDG:           profile.carrier.EPDG,
++			Underlay:       wifiSMSUnderlay{epdg: profile.carrier.EPDG},
++			RequireIPv4IMS: profile.settings.IPv4Only,
++		}),
++		IMS: ims.ServiceConfig{
++			DeregisterOwnContactOnClose: true,
++			SMSOnly:                     true,
++			AcceptIncomingSMS: func(_ context.Context, m imssms.Incoming) error {
++				if m.Text == "" && len(m.UserData) > 0 {
++					return &imssms.RPError{Cause: 97} // No binary/WAP/MMS handoff.
++				}
++				if err := queueIWLANPart(unifiedQueue, m.RawTPDU); err != nil {
++					slog.Warn("Wi-Fi SMS could not be durably queued")
++					return &imssms.RPError{Cause: imssms.RPCauseMemoryCapacityExceeded}
++				}
++				slog.Info("Wi-Fi SMS durably queued for ModemManager")
++				return nil
++			},
++		},
++	}
++	if profile.settings.IPv4Only {
++		cfg.Access.VoWiFi.Tunnel.PDNType = tunnel.PDNTypeIPv4
++	}
++	client, err := ims.New(reader, &cfg) // Takes ownership of reader.
++	if err != nil {
++		return errors.New("Wi-Fi SMS configuration was rejected by the carrier client")
++	}
++	defer func() {
++		if client.Close() != nil {
++			slog.Warn("Wi-Fi SMS receiver closed with unconfirmed network cleanup")
++		}
++	}()
++	events := client.Events()
++	defer events.Close()
++	if err := client.Connect(ctx); err != nil {
++		if ctx.Err() != nil {
++			return nil
++		}
++		return errors.New("Wi-Fi-only SMS registration failed; check Wi-Fi, the selected SIM and carrier settings")
++	}
++	slog.Info("Wi-Fi SMS receiver registered on Wi-Fi only")
++	for {
++		select {
++		case <-ctx.Done():
++			return nil
++		case state, ok := <-events.State:
++			if !ok || state.Status == ims.StatusFailed {
++				return errors.New("Wi-Fi SMS receiver lost registration")
++			}
++		case _, ok := <-events.Errors:
++			if !ok {
++				return errors.New("Wi-Fi SMS receiver event stream closed")
++			}
++			// Wire messages and identifiers never enter journald.
++		}
++	}
++}
++
++type wifiSMSUnderlay struct{ epdg string }
++
++func (wifiSMSUnderlay) LocalIP() netip.Addr { return netip.Addr{} }
++
++func bindM1892WiFi(_, _ string, conn syscall.RawConn) error {
++	var err error
++	if e := conn.Control(func(fd uintptr) {
++		err = unix.SetsockoptString(int(fd), unix.SOL_SOCKET, unix.SO_BINDTODEVICE, wifiSMSInterface)
++	}); e != nil {
++		return e
++	}
++	return err
++}
++
++func (wifiSMSUnderlay) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
++	return (&net.Dialer{Control: bindM1892WiFi}).DialContext(ctx, network, address)
++}
++
++func (wifiSMSUnderlay) ListenPacket(ctx context.Context, network, address string) (net.PacketConn, error) {
++	return (&net.ListenConfig{Control: bindM1892WiFi}).ListenPacket(ctx, network, address)
++}
++
++func usableEPDGAddress(addr netip.Addr) bool {
++	addr = addr.Unmap()
++	if !addr.IsGlobalUnicast() || addr.IsPrivate() {
++		return false
++	}
++	for _, prefix := range []netip.Prefix{
++		netip.MustParsePrefix("100.64.0.0/10"), netip.MustParsePrefix("198.18.0.0/15"),
++		netip.MustParsePrefix("192.0.2.0/24"), netip.MustParsePrefix("198.51.100.0/24"),
++		netip.MustParsePrefix("203.0.113.0/24"), netip.MustParsePrefix("2001:db8::/32"),
++	} {
++		if prefix.Contains(addr) {
++			return false
++		}
++	}
++	return true
++}
++
++func (u wifiSMSUnderlay) LookupNetIP(ctx context.Context, network, name string) ([]netip.Addr, error) {
++	if host, ok := carrierHost(name); !ok || host != u.epdg {
++		return nil, errors.New("Wi-Fi SMS resolves only the configured carrier gateway")
++	}
++	// Follow Linux resolver configuration. Direct DNS connections stay on
++	// Wi-Fi; a configured local resolver stub is reachable over loopback.
++	resolver := net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
++		host, _, err := net.SplitHostPort(address)
++		if err != nil {
++			return nil, err
++		}
++		if addr, err := netip.ParseAddr(host); err == nil && addr.IsLoopback() {
++			return (&net.Dialer{}).DialContext(ctx, network, address)
++		}
++		return u.DialContext(ctx, network, address)
++	}}
++	addrs, err := resolver.LookupNetIP(ctx, network, name)
++	if err != nil {
++		return nil, err
++	}
++	var result []netip.Addr
++	for _, addr := range addrs {
++		if usableEPDGAddress(addr) {
++			result = append(result, addr)
++		}
++	}
++	if len(result) == 0 {
++		return nil, errors.New("configured carrier gateway did not resolve to a usable address")
++	}
++	return result, nil
++}
+diff --git a/examples/wifi_sms_service_test.go b/examples/wifi_sms_service_test.go
+new file mode 100644
+index 0000000..7610878
+--- /dev/null
++++ b/examples/wifi_sms_service_test.go
+@@ -0,0 +1,176 @@
++//go:build linux
++
++package main
++
++import (
++	"context"
++	"net/netip"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	"github.com/damonto/wwan-go/qcom"
++)
++
++const carrierA = `[{"mcc":"001","mnc":"01","epdg":"a.example.net"}]`
++const carrierB = `[{"mcc":"999","mnc":"123","epdg":"b.example.net"}]`
++
++func TestWifiSMSProfileSelectsCarrierAndSlot(t *testing.T) {
++	for _, tc := range []struct {
++		settings, carriers, mcc, mnc, epdg string
++		slot                               int
++		ipv4                               bool
++	}{
++		{`{"slot":1}`, carrierA, "001", "01", "a.example.net", 1, false},
++		{`{"slot":2,"ipv4Only":true}`, carrierB, "999", "123", "b.example.net", 2, true},
++		{`{"slot":1}`, carrierB, "999", "123", "b.example.net", 1, false},
++		{`{"slot":2}`, carrierA, "001", "01", "a.example.net", 2, false},
++	} {
++		p, err := parseWifiSMSProfile([]byte(tc.settings), []byte(tc.carriers))
++		if err != nil || p.settings.Slot != tc.slot || p.settings.IPv4Only != tc.ipv4 ||
++			p.carrier.MCC != tc.mcc || p.carrier.MNC != tc.mnc || p.carrier.EPDG != tc.epdg {
++			t.Fatalf("config did not retain selected slot and carrier: %v", err)
++		}
++		if !physicalSIMMatches(p, tc.mcc, tc.mnc, "89000000000000000001F") ||
++			physicalSIMMatches(p, tc.mcc, "99", "89000000000000000001") {
++			t.Fatal("carrier match was not enforced")
++		}
++	}
++}
++
++func TestWifiSMSProfileRequiresExplicitValidConfiguration(t *testing.T) {
++	for _, settings := range []string{
++		`{}`, `{"slot":0}`, `{"slot":3}`, `{"slot":1,"autoSwitch":true}`,
++		`{"slot":2} {"slot":1}`, `{"slot":1,"iccid":"123"}`,
++	} {
++		if _, err := parseWifiSMSProfile([]byte(settings), []byte(carrierA)); err == nil {
++			t.Fatalf("accepted invalid service settings %s", settings)
++		}
++	}
++	for _, carriers := range []string{
++		`[]`, `[{"mcc":"001","mnc":"01"}]`,
++		`[{"mcc":"001","mnc":"01","epdg":"https://gateway.example.net"}]`,
++		`[{"mcc":"001","mnc":"01","epdg":"127.0.0.1"}]`,
++		`[{"mcc":"001","mnc":"01","epdg":"carrier.local"}]`,
++		`[{"mcc":"001","mnc":"01","epdg":"a.example.net"},{"mcc":"999","mnc":"123","epdg":"b.example.net"}]`,
++	} {
++		if _, err := parseWifiSMSProfile([]byte(`{"slot":1}`), []byte(carriers)); err == nil {
++			t.Fatal("accepted an invalid or ambiguous carrier profile")
++		}
++	}
++	p, err := parseWifiSMSProfile([]byte(`{"slot":2,"iccid":"89000000000000000001"}`), []byte(carrierA))
++	if err != nil || !physicalSIMMatches(p, "001", "01", "89000000000000000001F") ||
++		physicalSIMMatches(p, "001", "01", "89000000000000000002") {
++		t.Fatal("optional device-local SIM pin was not enforced")
++	}
++}
++
++func TestWifiSMSConfigCheckRejectsReadableAndLinkedFiles(t *testing.T) {
++	dir := t.TempDir()
++	if err := os.Chmod(dir, 0700); err != nil {
++		t.Fatal(err)
++	}
++	settings := filepath.Join(dir, "service.json")
++	carriers := filepath.Join(dir, "ims.json")
++	if err := os.WriteFile(settings, []byte(`{"slot":1}`), 0600); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(carriers, []byte(carrierA), 0600); err != nil {
++		t.Fatal(err)
++	}
++	if err := run(options{checkWifiSMS: true, carrierConfigDir: dir}); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Chmod(carriers, 0644); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := loadWifiSMSProfile(dir); err == nil {
++		t.Fatal("accepted readable carrier config")
++	}
++	if err := os.Rename(carriers, carriers+".other"); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Symlink(carriers+".other", carriers); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := loadWifiSMSProfile(dir); err == nil {
++		t.Fatal("followed a carrier config symlink")
++	}
++}
++
++type fakeWifiSMSDMS struct {
++	requested qcom.DMSSubscription
++	report    qcom.DMSSubscription
++	known     bool
++	reads     int
++}
++
++func (f *fakeWifiSMSDMS) DMSBindSubscription(_ context.Context, sub qcom.DMSSubscription) error {
++	f.requested = sub
++	return nil
++}
++
++func (f *fakeWifiSMSDMS) DMSBoundSubscription(context.Context) (qcom.DMSGetBindSubscriptionResponse, error) {
++	return qcom.DMSGetBindSubscriptionResponse{Subscription: f.report, SubscriptionKnown: f.known}, nil
++}
++
++func (f *fakeWifiSMSDMS) SerialNumbers(context.Context) (qcom.DMSSerialNumbers, error) {
++	f.reads++
++	return qcom.DMSSerialNumbers{IMEI: "000000000000001", IMEIKnown: true}, nil
++}
++
++func TestWifiSMSDMSUsesLogicalNotPhysicalRole(t *testing.T) {
++	ctx := context.Background()
++	for _, tc := range []struct {
++		slot uint8
++		want qcom.DMSSubscription
++	}{
++		{1, qcom.DMSSubscriptionPrimary},
++		{2, qcom.DMSSubscriptionSecondary},
++	} {
++		dms := &fakeWifiSMSDMS{report: tc.want, known: true}
++		if id, err := readWifiSMSIdentity(ctx, dms, tc.slot); err != nil || id == "" ||
++			dms.requested != tc.want || dms.reads != 1 {
++			t.Fatalf("unverified logical slot identity: %v", err)
++		}
++	}
++	for _, dms := range []*fakeWifiSMSDMS{
++		{report: qcom.DMSSubscriptionPrimary, known: true},
++		{report: qcom.DMSSubscriptionSecondary, known: false},
++	} {
++		if _, err := readWifiSMSIdentity(ctx, dms, 2); err == nil || dms.reads != 0 {
++			t.Fatal("used an identity before verifying the logical subscription")
++		}
++	}
++}
++
++func TestWifiSMSRefusesOutboundAndCommandLineSlotOverride(t *testing.T) {
++	base := options{wifiSMSInbox: true, driverKind: "qrtr", receiveOnly: true, requireActiveSlot: true}
++	if !wifiSMSOptionsOK(base) {
++		t.Fatal("service flags are not accepted")
++	}
++	manual := base
++	manual.slotExplicit = true
++	if err := run(manual); err == nil || !strings.Contains(err.Error(), "configure the slot and carrier") {
++		t.Fatalf("unexpected manual slot result: %v", err)
++	}
++	outgoing := base
++	outgoing.sendTo = "synthetic"
++	if err := run(outgoing); err == nil || !strings.Contains(err.Error(), "forbids outgoing SMS") {
++		t.Fatalf("unexpected outgoing SMS result: %v", err)
++	}
++}
++
++func TestUsableEPDGAddress(t *testing.T) {
++	for _, value := range []string{"127.0.0.1", "198.18.1.1", "100.64.0.1", "192.0.2.1", "::1", "2001:db8::1", "fc00::1"} {
++		if usableEPDGAddress(netip.MustParseAddr(value)) {
++			t.Fatalf("accepted a non-public gateway address: %s", value)
++		}
++	}
++	for _, value := range []string{"8.8.8.8", "2001:4860:4860::8888"} {
++		if !usableEPDGAddress(netip.MustParseAddr(value)) {
++			t.Fatalf("rejected a usable gateway address: %s", value)
++		}
++	}
++}
+diff --git a/ims.go b/ims.go
+index 29edfe9..887f905 100644
+--- a/ims.go
++++ b/ims.go
+@@ -8,6 +8,7 @@ import (
+ 
+ 	"github.com/damonto/ims-go/ims/registration"
+ 	imssession "github.com/damonto/ims-go/ims/session"
++	imssip "github.com/damonto/ims-go/ims/sip"
+ 	imssms "github.com/damonto/ims-go/ims/sms"
+ 	imsussd "github.com/damonto/ims-go/ims/ussd"
+ 	imsvoice "github.com/damonto/ims-go/ims/voice"
+@@ -32,8 +33,13 @@ func (c *Client) openIMS(ctx context.Context, setup *connectSetup) error {
+ 		setup.imsCfg.AccessNetworkInfo = accessIMS.AccessNetworkInfo
+ 	}
+ 
++	methods := ""
++	if setup.imsCfg.SMSOnly {
++		methods = imssip.SMSClientAllow
++	}
+ 	imsSession, err := imssession.Open(imssession.Config{
+ 		Transport:             setup.imsCfg.Transport,
++		AllowedMethods:        methods,
+ 		Logger:                c.cfg.Logger,
+ 		TransactionTimers:     setup.imsCfg.SIPTimers,
+ 		OpenReliableTransport: accessIMS.OpenReliableSIP,
+@@ -59,6 +65,8 @@ func (c *Client) openIMS(ctx context.Context, setup *connectSetup) error {
+ 		ServiceCenter:         setup.imsCfg.ServiceCenter,
+ 		DeliveryReportTimeout: setup.imsCfg.SMSDeliveryReportTimeout,
+ 		RequestStatusReport:   c.cfg.smsRequestStatusReport,
++		AcceptIncoming:        setup.imsCfg.AcceptIncomingSMS,
++		RejectSIMDataDownload: setup.imsCfg.SMSOnly,
+ 		OnIncoming:            c.handleSMS,
+ 		OnStatusReport:        c.handleSMSStatusReport,
+ 		OnError:               c.emitError,
+@@ -77,6 +85,9 @@ func (c *Client) openIMS(ctx context.Context, setup *connectSetup) error {
+ 	if err := reg.Subscribe(ctx); err != nil {
+ 		return err
+ 	}
++	if setup.imsCfg.SMSOnly {
++		return nil
++	}
+ 
+ 	ussd, err := imsussd.New(imsussd.Config{
+ 		Language:           setup.imsCfg.USSDLanguage,
+@@ -147,6 +158,7 @@ func ipLabel(ip net.IP) string {
+ 
+ func (c *Client) buildRegistrationConfig(cfg ServiceConfig, security imsSecurity) registration.Config {
+ 	return registration.Config{
++		SMSOnly:                   cfg.SMSOnly,
+ 		PrivateIdentity:           cfg.PrivateIdentity,
+ 		PublicIdentity:            cfg.PublicIdentity,
+ 		HomeDomain:                cfg.HomeDomain,
+diff --git a/ims/registration/registrar.go b/ims/registration/registrar.go
+index 3874fbf..1d0a029 100644
+--- a/ims/registration/registrar.go
++++ b/ims/registration/registrar.go
+@@ -34,6 +34,7 @@ const (
+ 
+ // Config specifies registration identity, transport security, and notifications.
+ type Config struct {
++	SMSOnly           bool
+ 	PrivateIdentity   string
+ 	PublicIdentity    string
+ 	HomeDomain        string
+diff --git a/ims/registration/request.go b/ims/registration/request.go
+index cd2eb44..5de39f3 100644
+--- a/ims/registration/request.go
++++ b/ims/registration/request.go
+@@ -161,6 +161,9 @@ func (s *Registrar) buildRegisterRequestForFlow(auth *security.Authorization, le
+ 		UserAgent:         state.UserAgent,
+ 		AccessNetworkInfo: accessNetworkInfo,
+ 	}.Apply(&msg)
++	if s.cfg.SMSOnly {
++		msg.Headers.Set("Allow", sip.SMSClientAllow)
++	}
+ 	if s.includePIDFForRegister() {
+ 		s.setRegisterPIDFBody(&msg, state)
+ 	}
+@@ -406,6 +409,9 @@ func (s *Registrar) registerContactValueForFlow(flow Flow, port int) string {
+ 		`+g.3gpp.smsip-msisdn-less`,
+ 		`+g.3gpp.srvcc-alerting`,
+ 	}
++	if s.cfg.SMSOnly {
++		params = []string{`+g.3gpp.smsip`, `+g.3gpp.smsip-msisdn-less`}
++	}
+ 	if s.cfg.IMEI != "" {
+ 		params = append(params, fmt.Sprintf(`+sip.instance="<%s>"`, imeiURN(s.cfg.IMEI)))
+ 	}
+@@ -415,7 +421,9 @@ func (s *Registrar) registerContactValueForFlow(flow Flow, port int) string {
+ 			"q="+formatRegistrationPreference(s.cfg.RegistrationPreference),
+ 		)
+ 	}
+-	params = append(params, "text")
++	if !s.cfg.SMSOnly {
++		params = append(params, "text")
++	}
+ 	return fmt.Sprintf("<%s>;%s", s.registerContactURI(flow.ContactHost, port), strings.Join(params, ";"))
+ }
+ 
+diff --git a/ims/registration/sms_only_test.go b/ims/registration/sms_only_test.go
+new file mode 100644
+index 0000000..e87c1ea
+--- /dev/null
++++ b/ims/registration/sms_only_test.go
+@@ -0,0 +1,20 @@
++package registration
++
++import (
++	"strings"
++	"testing"
++)
++
++func TestSMSOnlyContactDoesNotAdvertiseVoiceOrUSSD(t *testing.T) {
++	r := newTestService(t, Config{SMSOnly: true}, newTCPTransport(5062, 5060), stubCard{})
++	f := Flow{ContactHost: "192.0.2.14"}
++	contact := r.registerContactValueForFlow(f, 5060)
++	if !strings.Contains(contact, ";+g.3gpp.smsip;") {
++		t.Fatal("SMS-only contact did not advertise SMS")
++	}
++	for _, disabled := range []string{";audio", "mmtel", "ussi", "srvcc", ";text"} {
++		if strings.Contains(contact, disabled) {
++			t.Errorf("SMS-only contact advertises %s", disabled)
++		}
++	}
++}
+diff --git a/ims/session/session.go b/ims/session/session.go
+index 11f48f0..a6e1745 100644
+--- a/ims/session/session.go
++++ b/ims/session/session.go
+@@ -35,6 +35,7 @@ const (
+ 
+ type Config struct {
+ 	Transport             string
++	AllowedMethods        string
+ 	Logger                *slog.Logger
+ 	TransactionTimers     TransactionTimers
+ 	ResponseDecorator     func(*sip.Message)
+@@ -45,6 +46,9 @@ func (c Config) Normalized() (Config, error) {
+ 	if c.Logger == nil {
+ 		c.Logger = slog.Default()
+ 	}
++	if c.AllowedMethods == "" {
++		c.AllowedMethods = sip.DefaultClientAllow
++	}
+ 	timers, err := c.TransactionTimers.Normalized()
+ 	if err != nil {
+ 		return Config{}, err
+@@ -648,7 +652,7 @@ func (s *Stack) handleRequest(ctx context.Context, req Request) error {
+ 	if strings.EqualFold(req.Message.Method(), "OPTIONS") {
+ 		resp := sip.NewResponse(sipStatusOK, "OK")
+ 		resp.Headers = sip.ResponseHeaders(req.Message, sipStatusOK)
+-		resp.Headers.Add("Allow", sip.DefaultClientAllow)
++		resp.Headers.Add("Allow", s.cfg.AllowedMethods)
+ 		resp.Headers.Add("Supported", sip.DefaultClientSupported)
+ 		return s.WriteResponse(ctx, req, resp)
+ 	}
+@@ -660,7 +664,7 @@ func (s *Stack) handleRequest(ctx context.Context, req Request) error {
+ 	}
+ 	resp := sip.NewResponse(sipStatusMethodNotAllowed, "Method Not Allowed")
+ 	resp.Headers = sip.ResponseHeaders(req.Message, sipStatusMethodNotAllowed)
+-	resp.Headers.Add("Allow", sip.DefaultClientAllow)
++	resp.Headers.Add("Allow", s.cfg.AllowedMethods)
+ 	return s.WriteResponse(ctx, req, resp)
+ }
+ 
+diff --git a/ims/sip/request.go b/ims/sip/request.go
+index 3e6503c..a91eda7 100644
+--- a/ims/sip/request.go
++++ b/ims/sip/request.go
+@@ -11,6 +11,7 @@ import (
+ 
+ const (
+ 	DefaultClientAllow     = "ACK,BYE,CANCEL,INFO,INVITE,MESSAGE,NOTIFY,OPTIONS,PRACK,UPDATE"
++	SMSClientAllow         = "MESSAGE,NOTIFY,OPTIONS"
+ 	DefaultClientSupported = "199,path,sec-agree"
+ 	DefaultMaxForwards     = 70
+ )
+diff --git a/ims/sms/inbound.go b/ims/sms/inbound.go
+index e809566..2d6540e 100644
+--- a/ims/sms/inbound.go
++++ b/ims/sms/inbound.go
+@@ -110,6 +110,11 @@ func (s *Endpoint) handleInboundRP(ctx context.Context, msg sip.Message, rp rpMe
+ 			return nil
+ 		}
+ 		if isPPDataDownload(fields.part) {
++			if s.cfg.RejectSIMDataDownload {
++				s.sendInboundDeliveryReport(ctx, msg, newRPErrorDeliverReportMessage(rp.Reference,
++					rpCauseProtocolErrorUnspecified, tpFailureCauseUSIMDataDownloadError), info)
++				return nil
++			}
+ 			s.handlePPDataDownload(ctx, msg, rp, info)
+ 			return nil
+ 		}
+diff --git a/ims/sms/types.go b/ims/sms/types.go
+index eaeb7e6..1c13a28 100644
+--- a/ims/sms/types.go
++++ b/ims/sms/types.go
+@@ -19,6 +19,7 @@ type Config struct {
+ 	SubmitReportTimeout   time.Duration
+ 	DeliveryReportTimeout time.Duration
+ 	RequestStatusReport   bool
++	RejectSIMDataDownload bool
+ 	// AcceptIncoming synchronously persists or accepts an incoming RP-DATA.
+ 	// Returning an *RPError sends the corresponding negative delivery report.
+ 	AcceptIncoming func(context.Context, Incoming) error

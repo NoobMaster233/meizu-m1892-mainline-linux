@@ -4,7 +4,7 @@
  typedef struct _MMSmsPart MMSmsPart;
  
  #define SMS_PART_INVALID_INDEX G_MAXUINT
-+#define MM_M1892_IWLAN_SMS_CONTEXT 2
++#define MM_M1892_IWLAN_SMS_CONTEXT 0x49574c41u /* "IWLA": source namespace, not a SIM slot */
 +
 +const gchar *mm_sms_part_get_iwlan_queue_path (MMSmsPart *self);
 +void mm_sms_part_set_iwlan_queue_path (MMSmsPart *self, const gchar *path);

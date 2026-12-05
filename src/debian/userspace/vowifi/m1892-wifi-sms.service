@@ -1,0 +1,35 @@
+[Unit]
+Description=M1892 Wi-Fi SMS inbox (local SIM profile)
+Wants=NetworkManager.service ModemManager.service
+After=NetworkManager.service ModemManager.service
+ConditionPathExists=/etc/m1892/wifi-sms/service.json
+ConditionPathExists=/etc/m1892/wifi-sms/ims.json
+StartLimitIntervalSec=30min
+StartLimitBurst=6
+
+[Service]
+Type=exec
+User=root
+Group=root
+StateDirectory=m1892-iwlan-sms
+StateDirectoryMode=0700
+ExecStart=/usr/libexec/m1892/ims-wifi-sms -wifi-sms-inbox -receive-only -require-active-slot -driver qrtr -carrier-config-dir /etc/m1892/wifi-sms
+Restart=on-failure
+RestartSec=5min
+TimeoutStopSec=30s
+UMask=0077
+LimitCORE=0
+MemoryMax=256M
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_QIPCRTR
+RestrictNetworkInterfaces=wlan0 lo
+
+[Install]
+WantedBy=multi-user.target

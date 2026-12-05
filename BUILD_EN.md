@@ -6,7 +6,7 @@ For a first flash, use the [prebuilt installer](PACKAGE_INSTALL_EN.md). This
 page is for rebuilding the December maintenance components or developing the port.
 
 ```sh
-git clone --branch debian13-2026.12-preview.2 https://github.com/NoobMaster233/meizu-m1892-mainline-linux.git
+git clone --branch debian13-2026.12-preview.3 https://github.com/NoobMaster233/meizu-m1892-mainline-linux.git
 cd meizu-m1892-mainline-linux
 python3 tools/verify-source.py .
 sh tools/check-source.sh
@@ -19,7 +19,7 @@ workflow.
 
 ## Rebuild the maintenance components
 
-Download the source archive and checksums from the [maintenance release](https://github.com/NoobMaster233/meizu-m1892-mainline-linux/releases/tag/debian13-2026.12-preview.2).
+Download the source archive and checksums from the [maintenance release](https://github.com/NoobMaster233/meizu-m1892-mainline-linux/releases/tag/debian13-2026.12-preview.3).
 The `upstream/` archives pair with `src/debian/patches/` at this tag.
 
 - **Desktop collector:** Run the [DrKonqi builder](src/debian/scripts/build-drkonqi-pickup.sh)
@@ -31,6 +31,7 @@ The `upstream/` archives pair with `src/debian/patches/` at this tag.
   ModemManager uses the port's QMI/QRTR development libraries.
   The [IMS builder](src/debian/scripts/build-vowifi-receive-component.sh) runs
   the tests, race checks and vet before building its ARM64 binary with Go 1.27.4.
+  [Select your own SIM slot and carrier](WIFI_SMS_EN.md) when enabling it.
 - **Power:** Apply the [charge threshold patch](src/debian/maintenance/power/pmi8998-m1892-native-charge-thresholds.patch)
   followed by the [charging status patch](src/debian/maintenance/power/pmi8998-m1892-charge-status-readback.patch)
   when building your M1892 kernel.

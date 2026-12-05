@@ -1,6 +1,0 @@
-#!/bin/sh
-set -e
-if [ -d /run/systemd/system ]; then systemctl daemon-reload; fi
-if [ "$1" = purge ]; then
-    deb-systemd-helper purge m1892-secondary-receive-only.service >/dev/null || true
-fi

@@ -6,7 +6,7 @@
 12 月维护组件或继续适配的人。
 
 ```sh
-git clone --branch debian13-2026.12-preview.2 https://github.com/NoobMaster233/meizu-m1892-mainline-linux.git
+git clone --branch debian13-2026.12-preview.3 https://github.com/NoobMaster233/meizu-m1892-mainline-linux.git
 cd meizu-m1892-mainline-linux
 python3 tools/verify-source.py .
 sh tools/check-source.sh
@@ -18,7 +18,7 @@ sh tools/check-source.sh
 
 ## 重建维护组件
 
-从[维护发布页](https://github.com/NoobMaster233/meizu-m1892-mainline-linux/releases/tag/debian13-2026.12-preview.2)取源码归档和校验值。源码归档中的
+从[维护发布页](https://github.com/NoobMaster233/meizu-m1892-mainline-linux/releases/tag/debian13-2026.12-preview.3)取源码归档和校验值。源码归档中的
 `upstream/` 与本标签的 `src/debian/patches/` 配套。
 
 - **桌面收集程序**：在 Debian 13 ARM64 上运行
@@ -28,7 +28,8 @@ sh tools/check-source.sh
   固定上游归档和同分支补丁。Spacebar 构建器接收已校验的 Debian ARM64 根文件系统
   tar 作为 SDK 输入。ModemManager 使用本项目的 QMI/QRTR 开发库。
   [IMS 接入](src/debian/scripts/build-vowifi-receive-component.sh)使用固定 Go 源码，
-  本版以 Go 1.27.4 运行单元测试、竞态测试和 vet 后生成 ARM64 程序。
+  以 Go 1.27.4 运行单元测试、竞态测试和 vet 后生成 ARM64 程序。部署时由机主
+  [选择自己的卡槽和运营商](WIFI_SMS.md)，普通系统使用现有 SIM 和网络设置。
 - **电源**：[充电阈值](src/debian/maintenance/power/pmi8998-m1892-native-charge-thresholds.patch)
   与[充电状态修正](src/debian/maintenance/power/pmi8998-m1892-charge-status-readback.patch)
   按此顺序叠加到 M1892 内核，适用于自行构建内核的用户。

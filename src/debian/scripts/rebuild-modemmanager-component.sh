@@ -12,8 +12,7 @@ for tool in tar patch sha256sum df; do command -v "$tool" >/dev/null; done
 expected=aa9bcdceae348c49c53db9935942dbacf3a9d4d146499b8ca6d98526d9c5f56e
 ims_patch=$tree/patches/modemmanager-qmi-sms-ims-domain.patch
 patches="$ims_patch
-$tree/patches/modemmanager-qmi-primary-gw-identity.patch
-$tree/patches/modemmanager-qmi-secondary-receive-only.patch
+$tree/patches/modemmanager-sms-namespaces.patch
 $tree/patches/modemmanager-m1892-iwlan-sms-inbox.patch"
 printf '%s\n' "$patches" | while IFS= read -r p; do [ -s "$p" ]; done
 [ "$(sha256sum "$archive" | cut -d ' ' -f1)" = "$expected" ]

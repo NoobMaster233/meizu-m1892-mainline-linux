@@ -6,7 +6,7 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 python3 "$root/tools/verify-source.py" "$root"
 python3 "$root/tools/test-source-privacy.py"
 python3 - "$root" <<'PY'
-import ast, pathlib, re, subprocess, sys
+import ast, json, pathlib, re, shlex, subprocess, sys
 root = pathlib.Path(sys.argv[1])
 count = 0
 for path in sorted((root / 'src/debian').rglob('*')):
@@ -25,6 +25,23 @@ for path in root.glob('*.md'):
         if not (path.parent / target.split('#', 1)[0]).exists():
             raise SystemExit(f'Broken documentation link: {path.name}: {target}')
 print(f'SHELL_SYNTAX_AND_DOC_LINKS_PASS scripts={count}')
+wifi = root / 'src/debian/userspace/vowifi'
+service_example = json.loads((wifi / 'service.example.json').read_text())
+carrier_example = json.loads((wifi / 'ims.example.json').read_text())
+if service_example.get('slot') is not None or service_example.get('iccid'):
+    raise SystemExit('The release must leave SIM selection to the device owner')
+if carrier_example != [{'mcc': '', 'mnc': '', 'epdg': ''}]:
+    raise SystemExit('The release must not provide a default carrier')
+unit = (wifi / 'm1892-wifi-sms.service').read_text().splitlines()
+commands = [shlex.split(line.split('=', 1)[1]) for line in unit if line.startswith('ExecStart=')]
+if len(commands) != 1 or not {'-wifi-sms-inbox', '-receive-only', '-require-active-slot'}.issubset(commands[0]):
+    raise SystemExit('Unexpected Wi-Fi SMS service options')
+if any(arg.lstrip('-').split('=', 1)[0] in {'slot', 'epdg', 'imei'} or arg.startswith('-owner-') for arg in commands[0][1:]):
+    raise SystemExit('The Wi-Fi SMS unit must not override the local SIM profile')
+if not {'ConditionPathExists=/etc/m1892/wifi-sms/service.json',
+        'ConditionPathExists=/etc/m1892/wifi-sms/ims.json'}.issubset(unit):
+    raise SystemExit('Explicit local configuration is required')
+print('WIFI_SMS_PROFILE_IS_OPT_IN_PASS')
 PY
 scripts=$root/src/debian/scripts
 sh "$scripts/test-commission-stage7-geometry.sh"

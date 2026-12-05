@@ -13,7 +13,7 @@ command -v "$go" >/dev/null
 [ "$(df -Pk "$(dirname "$out")" | awk 'NR==2 {print $4}')" -ge 4194304 ]
 case "$(stat -f -c %T "$(dirname "$out")")" in ext2/ext3|ext4) ;; *) exit 2;; esac
 wwan_patches='wwan-go-slot-scoped-sim wwan-go-preserve-partial-isim'
-ims_patches='ims-go-require-active-slot ims-go-protected-wlan-pani ims-go-receive-ipv4-only ims-go-bounded-receive-observation ims-go-netstack-tcp-accept-lock-order ims-go-observation-register-lease ims-go-own-contact-deregister-retry ims-go-deregister-retry-tcp-keepalive ims-go-owner-wifi-sms-service ims-go-m1892-unified-sms-queue'
+ims_patches='ims-go-require-active-slot ims-go-protected-wlan-pani ims-go-receive-ipv4-only ims-go-bounded-receive-observation ims-go-netstack-tcp-accept-lock-order ims-go-observation-register-lease ims-go-own-contact-deregister-retry ims-go-deregister-retry-tcp-keepalive ims-go-m1892-wifi-sms-inbox'
 for name in $wwan_patches $ims_patches; do
     [ -s "$tree/patches/$name.patch" ]
 done

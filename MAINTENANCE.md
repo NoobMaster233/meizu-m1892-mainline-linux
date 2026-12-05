@@ -2,12 +2,15 @@
 
 简体中文 | [English](MAINTENANCE_EN.md)
 
-在[发布页](https://github.com/NoobMaster233/meizu-m1892-mainline-linux/releases/tag/debian13-2026.12-preview.2)选你需要的文件：
+在[发布页](https://github.com/NoobMaster233/meizu-m1892-mainline-linux/releases/tag/debian13-2026.12-preview.3)选你需要的文件：
 
 | 想做什么 | 下载 |
 | --- | --- |
 | 更新桌面的崩溃报告收集程序 | `m1892-drkonqi-pickup_6.3.4-1m1892.1_arm64.deb` |
+| 按自己的 SIM 和运营商使用 Wi‑Fi 短信 | `m1892-debian13-wifi-sms-2026.12-preview.3-arm64.tar.gz` · [配置步骤](WIFI_SMS.md) |
 | 重建这些组件，或适配内核、充电与恢复 | `m1892-debian13-component-sources-2026.12.tar.gz` · [构建说明](BUILD.md) |
+
+需要按自己的 SIM 配置 Wi‑Fi 短信时，查看[通用收件源码与配置](WIFI_SMS.md)。
 
 第一次刷机请走[完整安装流程](PACKAGE_INSTALL.md)。上表是给已经运行
 Debian 13 + Plasma Mobile 的 M1892 使用的维护组件。

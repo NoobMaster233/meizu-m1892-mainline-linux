@@ -1,0 +1,199 @@
+--- a/src/mm-base-sms.c
++++ b/src/mm-base-sms.c
+@@ -67,6 +67,7 @@ static guint signals[SIGNAL_LAST] = { 0 };
+ 
+ struct _MMBaseSmsPrivate {
+     gboolean initialized;
++    guint storage_context;
+ 
+     /* The connection to the system bus */
+     GDBusConnection *connection;
+@@ -745,6 +746,19 @@ mm_base_sms_get_storage (MMBaseSms *self)
+     return mm_gdbus_sms_get_storage (MM_GDBUS_SMS (self));
+ }
+ 
++guint
++mm_base_sms_get_storage_context (MMBaseSms *self)
++{
++    return self->priv->storage_context;
++}
++
++void
++mm_base_sms_set_storage_context (MMBaseSms *self, guint context)
++{
++    g_return_if_fail (!self->priv->initialized);
++    self->priv->storage_context = context;
++}
++
+ gboolean
+ mm_base_sms_is_multipart (MMBaseSms *self)
+ {
+diff --git a/src/mm-base-sms.h b/src/mm-base-sms.h
+index ecd7ad2..f94f546 100644
+--- a/src/mm-base-sms.h
++++ b/src/mm-base-sms.h
+@@ -124,6 +124,9 @@ void          mm_base_sms_export      (MMBaseSms *self);
+ void          mm_base_sms_unexport    (MMBaseSms *self);
+ const gchar  *mm_base_sms_get_path    (MMBaseSms *self);
+ MMSmsStorage  mm_base_sms_get_storage (MMBaseSms *self);
++/* Internal subscription namespace, not a modem storage index or a D-Bus ABI. */
++guint         mm_base_sms_get_storage_context (MMBaseSms *self);
++void          mm_base_sms_set_storage_context (MMBaseSms *self, guint context);
+ 
+ gboolean     mm_base_sms_has_part_index (MMBaseSms *self,
+                                          guint index);
+diff --git a/src/mm-broadband-modem-qmi.c b/src/mm-broadband-modem-qmi.c
+index 8a740e8..09b5338 100644
+--- a/src/mm-sms-list.c
++++ b/src/mm-sms-list.c
+@@ -269,10 +269,18 @@ mm_sms_list_add_sms (MMSmsList *self,
+ 
+ /*****************************************************************************/
+ 
++typedef struct {
++    MMSmsPart *part;
++    guint storage_context;
++} MultipartLookup;
++
+ static gint
+ cmp_sms_by_number_reference (MMBaseSms *sms,
+-                             MMSmsPart *part)
++                             MultipartLookup *lookup)
+ {
++    MMSmsPart *part = lookup->part;
++    if (mm_base_sms_get_storage_context (sms) != lookup->storage_context)
++        return -1;
+     if (!mm_base_sms_is_multipart (sms))
+         return -1;
+ 
+@@ -291,6 +299,7 @@ cmp_sms_by_number_reference (MMBaseSms *sms,
+ typedef struct {
+     guint part_index;
+     MMSmsStorage storage;
++    guint storage_context;
+ } PartIndexAndStorage;
+ 
+ static guint
+@@ -298,6 +307,7 @@ cmp_sms_by_part_index_and_storage (MMBaseSms *sms,
+                                    PartIndexAndStorage *ctx)
+ {
+     return !(mm_base_sms_get_storage (sms) == ctx->storage &&
++             mm_base_sms_get_storage_context (sms) == ctx->storage_context &&
+              mm_base_sms_has_part_index (sms, ctx->part_index));
+ }
+ 
+@@ -331,9 +341,10 @@ take_multipart (MMSmsList *self,
+ {
+     GList *l;
+     guint concat_reference;
++    MultipartLookup lookup = { part, mm_base_sms_get_storage_context (sms) };
+ 
+     concat_reference = mm_sms_part_get_concat_reference (part);
+-    l = g_list_find_custom (self->priv->list, part,
++    l = g_list_find_custom (self->priv->list, &lookup,
+                             (GCompareFunc)cmp_sms_by_number_reference);
+     if (l) {
+         /* Try to take the part */
+@@ -358,10 +369,11 @@ take_multipart (MMSmsList *self,
+     return TRUE;
+ }
+ 
+-gboolean
+-mm_sms_list_has_part (MMSmsList *self,
+-                      MMSmsStorage storage,
+-                      guint index)
++static gboolean
++has_part_in_context (MMSmsList *self,
++                     MMSmsStorage storage,
++                     guint index,
++                     guint storage_context)
+ {
+     PartIndexAndStorage ctx;
+ 
+@@ -371,12 +383,19 @@ mm_sms_list_has_part (MMSmsList *self,
+ 
+     ctx.part_index = index;
+     ctx.storage = storage;
++    ctx.storage_context = storage_context;
+ 
+     return !!g_list_find_custom (self->priv->list,
+                                  &ctx,
+                                  (GCompareFunc)cmp_sms_by_part_index_and_storage);
+ }
+ 
++gboolean
++mm_sms_list_has_part (MMSmsList *self, MMSmsStorage storage, guint index)
++{
++    return has_part_in_context (self, storage, index, 0);
++}
++
+ gboolean
+ mm_sms_list_take_part (MMSmsList *self,
+                        MMBaseSms *uninitialized_sms,
+@@ -386,9 +405,10 @@ mm_sms_list_take_part (MMSmsList *self,
+                        GError **error)
+ {
+     /* Ensure we don't have already taken a part with the same index */
+-    if (mm_sms_list_has_part (self,
++    if (has_part_in_context (self,
+                               storage,
+-                              mm_sms_part_get_index (part))) {
++                              mm_sms_part_get_index (part),
++                              mm_base_sms_get_storage_context (uninitialized_sms))) {
+         g_set_error (error,
+                      MM_CORE_ERROR,
+                      MM_CORE_ERROR_FAILED,
+diff --git a/src/mm-sms-qmi.c b/src/mm-sms-qmi.c
+index 2130ac5..1e2f509 100644
+--- a/src/tests/test-sms-list.c
++++ b/src/tests/test-sms-list.c
+@@ -127,6 +127,41 @@ test_mbim_multipart_zero_index (void)
+ 
+ /****************************************************************/
+ 
++static void
++test_subscription_namespace (void)
++{
++    /* Public upstream fixture: identical sender/reference/index on two SIMs
++     * must neither deduplicate nor assemble into the same multipart SMS. */
++    const gchar *pdu =
++        "07912160130300f4440b915155685703f900005240713104738a3e050003c40202da6f37881e96"
++        "9fcbf4b4fb0ccabfeb20f4fb0ea287e5e7323ded3e83dae17519747fcbd96490b95c6683d27310"
++        "1d5d0601";
++    MMSmsList *list = mm_sms_list_new (NULL);
++    guint n;
++    for (n = 0; n < 3; n++) {
++        GError *error = NULL;
++        MMSmsPart *part = mm_sms_part_3gpp_new_from_pdu (0, pdu, NULL, &error);
++        MMBaseSms *sms = MM_BASE_SMS (g_object_new (MM_TYPE_BASE_SMS,
++            MM_BASE_SMS_IS_3GPP, TRUE, MM_BASE_SMS_DEFAULT_STORAGE, MM_SMS_STORAGE_ME, NULL));
++        g_assert_no_error (error);
++        mm_base_sms_set_storage_context (sms, n ? 1 : 0);
++        if (n < 2) {
++            g_assert_true (mm_sms_list_take_part (list, sms, part, MM_SMS_STATE_RECEIVING,
++                                                MM_SMS_STORAGE_ME, &error));
++            g_assert_no_error (error);
++        } else {
++            g_assert_false (mm_sms_list_take_part (list, sms, part, MM_SMS_STATE_RECEIVING,
++                                                 MM_SMS_STORAGE_ME, &error));
++            g_assert_error (error, MM_CORE_ERROR, MM_CORE_ERROR_FAILED);
++            g_clear_error (&error);
++            mm_sms_part_free (part);
++        }
++        g_object_unref (sms);
++    }
++    g_assert_cmpuint (mm_sms_list_get_count (list), ==, 2);
++    g_object_unref (list);
++}
++
+ int main (int argc, char **argv)
+ {
+     setlocale (LC_ALL, "");
+@@ -135,6 +170,7 @@ int main (int argc, char **argv)
+ 
+     g_test_add_func ("/MM/SMS/3GPP/sms-list/zero-index", test_mbim_multipart_zero_index);
+     g_test_add_func ("/MM/SMS/3GPP/sms-list/mbim-multipart-unstored", test_mbim_multipart_unstored);
++    g_test_add_func ("/MM/SMS/3GPP/sms-list/subscription-namespace", test_subscription_namespace);
+ 
+     return g_test_run ();
+ }

@@ -25,7 +25,7 @@ meson setup "$out/build" "$src" --buildtype=release --prefix=/opt/m1892-modemman
     -Dplugin_generic=enabled -Dplugin_qcom_soc=enabled -Dsystemd_journal=true \
     -Dsystemd_suspend_resume=true -Dsystemdsystemunitdir=no -Dpolkit=strict \
     -Dauto_features=disabled \
-    '-Ddist_version="1.25.95_git20260709-m1892ims1-secondary-rx1"' \
+    '-Ddist_version="1.25.95_git20260709-m1892-iwlan"' \
     -Dc_link_args='-Wl,--build-id=none,-rpath,/opt/m1892-modemmanager/lib/aarch64-linux-gnu:/opt/m1892-mm-libqmi/lib/aarch64-linux-gnu' \
     >"$out/setup.log" 2>&1 || { tail -60 "$out/setup.log"; exit 1; }
 meson compile -C "$out/build" -j 4 ModemManager test-sms-list test-sms-part-3gpp \
