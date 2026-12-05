@@ -8,7 +8,7 @@ Plasma Mobile 和 Freedreno 图形驱动。
 **[12 月维护更新](https://github.com/NoobMaster233/meizu-m1892-mainline-linux/releases/tag/debian13-2026.12-preview.2)** · [这一版更新了什么](CHANGELOG.md)
 
 - **已经装好 Debian？** 从[维护更新指南](MAINTENANCE.md)开始，按需安装桌面组件，
-  或查看双卡、短信及电源相关的组件与源码。
+  或查看电源、启动检查和恢复相关的源码。
 - **第一次安装？** 下载[完整安装包](https://github.com/NoobMaster233/meizu-m1892-mainline-linux/releases/tag/debian13-2026.10-preview.1)，
   先做[备份](BACKUP.md)，再按[中文步骤](PACKAGE_INSTALL.md)安装。首次开机通过向导
   创建自己的账户。

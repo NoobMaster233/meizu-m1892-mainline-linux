@@ -10,7 +10,7 @@ are optional updates for an existing installation.
 | Desktop, display, touch | Plasma Mobile, FD630 hardware rendering, touch, brightness and blank/wake have device evidence. Some desktop applications do not fit narrow screens. |
 | Sensors | Accelerometer, rotation, light and proximity have test evidence. Rotation behavior can vary by application. |
 | Networking | 2.4/5 GHz Wi-Fi and LTE data tested. Each device reads its own factory WLAN identity; no shared owner MAC is shipped. |
-| Calls and SMS | Cellular SMS, calls and receiver/speaker/microphone routes have been tested. The December components add [German O2 secondary-SIM Wi-Fi texts](WIFI_SMS_EN.md) to the same Spacebar inbox. Use a device known to work for emergency calls. |
+| Calls and SMS | Cellular SMS, calls and receiver/speaker/microphone routes have been tested. Spacebar handles cellular messages; SIM and data choices belong to the device owner. Use a device known to work for emergency calls. |
 | Bluetooth | HID pairing/reconnection tested. This does not establish support for every headset or peripheral. |
 | Audio and video | Speaker, recording and call routes tested. Venus H.264 decoding is limited to integrated application paths, not every browser or codec. |
 | USB and charging | USB host gamepad, limited charge-through and 5 V charging tested. The December sources include [native charge thresholds](src/debian/maintenance/power/pmi8998-m1892-native-charge-thresholds.patch). |

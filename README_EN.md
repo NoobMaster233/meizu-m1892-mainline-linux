@@ -8,7 +8,7 @@ Debian 13, Plasma Mobile and Freedreno graphics.
 **[December maintenance update](https://github.com/NoobMaster233/meizu-m1892-mainline-linux/releases/tag/debian13-2026.12-preview.2)** · [What's new](CHANGELOG_EN.md)
 
 - **Already running Debian?** Start with the [update guide](MAINTENANCE_EN.md)
-  for the desktop package, dual-SIM and messaging components, and power sources.
+  for the desktop package and the power, boot and recovery sources.
 - **Installing for the first time?** Download the
   [full installer](https://github.com/NoobMaster233/meizu-m1892-mainline-linux/releases/tag/debian13-2026.10-preview.1),
   [back up](BACKUP_EN.md), and follow the [installation guide](PACKAGE_INSTALL_EN.md).

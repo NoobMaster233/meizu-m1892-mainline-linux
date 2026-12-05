@@ -10,10 +10,6 @@ files and messages stay in place. [Download and update guide](MAINTENANCE_EN.md)
 - **Desktop:** The startup crash-report collector exits when it reaches the end
   of its journal scan. Live crash processing continues as usual. The desktop fix
   is available as a standalone Debian package.
-- **Messaging:** ModemManager handles primary-SIM identification and incoming
-  messages on the second SIM. The optional German O2 Wi-Fi SMS component uses the
-  same Spacebar inbox as cellular messages, assembles multipart texts, and
-  acknowledges handoff after saving. The Wi-Fi profile is receive-only.
 - **Battery:** Kernel patches add native start and stop charge thresholds and
   report live charging status to desktop applications through UPower.
 - **Recovery and builds:** Updated boot-time filesystem checks, watchdog

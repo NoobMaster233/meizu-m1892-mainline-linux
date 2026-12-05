@@ -7,7 +7,6 @@ Choose what you need from the [release page](https://github.com/NoobMaster233/me
 | What you want to do | Download |
 | --- | --- |
 | Update the desktop crash-report collector | `m1892-drkonqi-pickup_6.3.4-1m1892.1_arm64.deb` |
-| Install the communications components or set up Wi-Fi SMS on a German O2 secondary SIM | `m1892-debian13-comms-2026.12-arm64.tar.gz` · [configuration guide](WIFI_SMS_EN.md) |
 | Rebuild components or work on the kernel, charging and recovery | `m1892-debian13-component-sources-2026.12.tar.gz` · [build guide](BUILD_EN.md) |
 
 For a first installation, follow the [full installation guide](PACKAGE_INSTALL_EN.md).
